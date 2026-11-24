@@ -10,8 +10,8 @@ Two variants are published per release. They share identical application code an
 
 | Tag | PyTorch | CUDA wheels | Supported GPUs |
 |-----|---------|-------------|----------------|
-| `:latest`, `:0.4.8` | 2.7.1 | cu126 | Pascal (10xx) through Hopper |
-| `:blackwell`, `:0.4.8-blackwell` | 2.8.0 | cu128 | Blackwell (RTX 50xx) |
+| `:latest`, `:0.4.9` | 2.7.1 | cu126 | Pascal (10xx) through Hopper |
+| `:blackwell`, `:0.4.9-blackwell` | 2.8.0 | cu128 | Blackwell (RTX 50xx) |
 
 If your GPU is an RTX 50xx, pull `:blackwell`. Every other NVIDIA card from 10xx onward should pull `:latest`.
 
@@ -61,6 +61,11 @@ Generate a read token at https://huggingface.co/settings/tokens and pass it as `
 | `POST /v1/audio/transcriptions` | OpenAI-compatible transcription |
 | `POST /v1/audio/translations` | OpenAI-compatible translation |
 | `GET /v1/models` | List available models |
+| `POST /jobs` | Submit a transcription and receive a job id |
+| `GET /jobs/{id}` | Job status and progress |
+| `GET /jobs` | List jobs (off unless `JOBS_LIST_ENABLED`) |
+| `GET /jobs/{id}/result` | Finished transcription, in any output format |
+| `DELETE /jobs/{id}` | Cancel a job or drop a finished transcript |
 | `GET /health` | Health probe |
 | `GET /metrics` | Prometheus OpenMetrics text |
 | `GET /queue-metrics` | Legacy JSON queue snapshot |
@@ -86,6 +91,12 @@ Common environment variables. Full reference is in the GitHub README.
 | `NO_SPEECH_THRESHOLD` | `0.6` | Native faster-whisper silence threshold (`0`-`1`) |
 | `COMPRESSION_RATIO_THRESHOLD` | `2.4` | Native faster-whisper fallback threshold (greater than `0`) |
 | `LOG_PROB_THRESHOLD` | `-1.0` | Native faster-whisper fallback threshold (at most `0`) |
+| `ASYNC_JOBS_ENABLED` | `true` | Offer the `/jobs` API |
+| `MAX_ASYNC_JOBS` | `16` | Jobs queued or running at once (`0` for no limit) |
+| `JOB_RESULT_TTL_SECONDS` | `86400` | How long a finished job's result stays fetchable |
+| `JOBS_LIST_ENABLED` | `false` | Whether `GET /jobs` lists job ids |
+
+A submit to `/jobs` answers with a job id while the transcription continues on the server, which suits recordings that take longer than a client is willing to wait. Identical submits attach to the job already in progress. The service has no authentication, so a job id is the only gate on its transcript.
 
 Set `WHISPER_DECODE_MODE=native` when decoder thresholds must alter decoding.
 Pinned WhisperX batched generation receives the values but does not apply its

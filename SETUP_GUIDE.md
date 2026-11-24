@@ -180,13 +180,16 @@ INFO:     Uvicorn running on http://0.0.0.0:9000
 # Health check
 curl http://localhost:9000/health
 
-# Expected response:
+# Expected response (shortened):
 {
   "status": "healthy",
   "device": "cuda",
-  "loaded_models": []
+  "loaded_models": [],
+  "reasons": []
 }
 ```
+
+A 503 response with `"status": "degraded"` lists its causes in `reasons` (low shared memory or disk, or a pipeline stage that does not answer).
 
 ### Step 6: Configure Speakr
 
@@ -329,6 +332,19 @@ conditioning, and prompt-scope settings are documented in the
 defaults; malformed values prevent startup. Native-only settings do not change
 batched fallback or previous-text conditioning.
 
+### Asynchronous Jobs
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ASYNC_JOBS_ENABLED` | `true` | Offer `POST /jobs` and the rest of the job API |
+| `MAX_ASYNC_JOBS` | `16` | Jobs queued or running at once (`0` for no limit); further submits answer 503 |
+| `JOB_RESULT_TTL_SECONDS` | `86400` | How long a finished job's result stays fetchable |
+| `JOBS_LIST_ENABLED` | `false` | Whether `GET /jobs` lists job ids; the counts in `/health` carry no ids |
+
+A job waits for room in the pipeline without a deadline, because `MAX_ASYNC_JOBS` bounds the backlog. Synchronous requests keep the admission queue bounds.
+
+Decoding happens at submit, so a queued job holds its decoded audio, about 115 MB per hour of it, until the job ends: at the default of 16 jobs of 8 hours each, about 15 GB under `JOB_DIR`. A finished job keeps only its transcript and state until `JOB_RESULT_TTL_SECONDS` passes.
+
 ### Performance Tuning
 
 Edit `.env` on the WhisperX service:
@@ -453,6 +469,20 @@ curl -X POST http://localhost:9000/asr \
   -F "max_speakers=4"
 ```
 
+### Step 3.5: Test an Asynchronous Job
+
+A submit returns a job id and the transcription continues on the server, which suits recordings longer than a client's timeout.
+
+```bash
+JOB=$(curl -s -X POST "http://localhost:9000/jobs?diarize=false" \
+  -F "audio_file=@test.mp3" | python3 -c "import json,sys; print(json.load(sys.stdin)['job_id'])")
+
+curl -s "http://localhost:9000/jobs/$JOB" | python3 -m json.tool
+curl -s "http://localhost:9000/jobs/$JOB/result" | python3 -m json.tool | head -20
+```
+
+The status answer carries `status`, `progress` and `error`. The result answers 202 while the job is unfinished. Set `ASYNC_JOBS_ENABLED=false` to turn the API off.
+
 ### Step 4: Test from Speakr
 
 1. Log into Speakr
@@ -522,6 +552,29 @@ nvidia-smi -l 1
 3. Use `COMPUTE_TYPE=int8`
 4. Close other GPU applications
 
+### Issue: Long Files Fail or the Service Stops Answering
+
+**Symptoms:** several long recordings (hours each) sent at once end in errors such as "object store is full", or the service stops answering until it is restarted.
+
+**Solutions:**
+1. Limit the audio in progress and the queue in `.env` (all limits are off by default):
+   ```bash
+   # Refuse files longer than 8 hours (413)
+   MAX_AUDIO_SECONDS=28800
+   # At most 6 hours of audio in the pipeline at once; further requests are queued
+   MAX_INFLIGHT_AUDIO_SECONDS=21600
+   # At most 4 waiting requests and 12 hours of waiting audio, each for at
+   # most 30 minutes; beyond that, 503 with Retry-After
+   MAX_QUEUED_REQUESTS=4
+   MAX_QUEUED_AUDIO_SECONDS=43200
+   QUEUE_WAIT_TIMEOUT_SECONDS=1800
+   ```
+2. Point `JOB_DIR` at a volume with free disk space (about 115 MB per hour of audio, plus the upload).
+3. Keep the `restart: unless-stopped` policy. After about three minutes of failed health checks, the container exits and is started again with clean shared memory (`WATCHDOG_*` settings in the README).
+4. In Speakr, keep the number of concurrent ASR jobs low, and let a timed-out long job finish on the server before sending it again.
+
+See "Long Files, Overload and Self-Healing" in the README for every setting.
+
 ### Issue: Speaker Diarization Fails
 
 **Check:**
@@ -530,6 +583,7 @@ nvidia-smi -l 1
 3. Check logs: `docker compose logs | grep -i diarization`
 
 **Solutions:**
+- Look for `"diarization": {"status": "failed", "error": ...}` in the `/asr` JSON response or an `X-Diarization-Status: failed` header; the cause is in the error text
 - Verify token: Visit https://huggingface.co/settings/tokens
 - Accept agreements again
 - Check if pyannote models can download (internet access required on first run)

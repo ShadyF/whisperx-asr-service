@@ -1,6 +1,6 @@
 # WhisperX ASR API Service
 
-[![Version](https://img.shields.io/badge/version-0.4.8-blue.svg)](https://github.com/ShadyF/whisperx-asr-service/releases/tag/v0.4.8)
+[![Version](https://img.shields.io/badge/version-0.4.9-blue.svg)](https://github.com/ShadyF/whisperx-asr-service/releases/tag/v0.4.9)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Docker Build](https://github.com/murtaza-nasir/whisperx-asr-service/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/murtaza-nasir/whisperx-asr-service/actions/workflows/docker-publish.yml)
 [![GHCR](https://img.shields.io/badge/GHCR-shadyf%2Fwhisperx--asr--service-blue?logo=github)](https://github.com/shadyf/whisperx-asr-service/pkgs/container/whisperx-asr-service)
@@ -343,6 +343,138 @@ curl -X POST http://localhost:9000/asr \
 }
 ```
 
+### Asynchronous Jobs
+
+A submit returns a job id at once and the transcription continues on the server, so a client timeout or a dropped connection does not lose the work. The synchronous endpoints are unchanged; this surface is an addition, and `ASYNC_JOBS_ENABLED=false` removes it.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /jobs` | Accept an upload and return a job id. |
+| `GET /jobs/{job_id}` | Status and progress. |
+| `GET /jobs/{job_id}/result` | The finished transcription, in the requested format. |
+| `DELETE /jobs/{job_id}` | Cancel a job, or drop a finished transcript. |
+| `GET /jobs` | The jobs this process knows about, newest first. Off unless `JOBS_LIST_ENABLED` is set. |
+
+`POST /jobs` takes the same file field and the same parameters as `/asr`, apart from `output_format`. The raw result is stored and formatted when it is fetched, so one job serves every format.
+
+The upload is received and decoded before the submit answers. A file longer than `MAX_AUDIO_SECONDS` is therefore refused at submit with **413**, audio that cannot be decoded with **400**, and no job is created in either case. Only the wait for the pipeline happens in the background.
+
+**Submit**
+
+```bash
+curl -X POST "http://localhost:9000/jobs?diarize=true&language=en" \
+  -F "audio_file=@meeting.mp3"
+```
+
+```json
+{
+  "job_id": "9f8c1d0e4b7a42f38e5c6d7a8b9c0d1e",
+  "status": "queued",
+  "audio_seconds": 7412.4,
+  "filename": "meeting.mp3",
+  "progress": {"stage": null, "fraction": 0.0, "fraction_estimated": true,
+               "elapsed_seconds": 0.0, "eta_seconds": null},
+  "error": null,
+  "deduplicated": false,
+  "submissions": 1,
+  "poll_after_seconds": 10,
+  "status_url": "/jobs/9f8c1d0e4b7a42f38e5c6d7a8b9c0d1e",
+  "result_url": "/jobs/9f8c1d0e4b7a42f38e5c6d7a8b9c0d1e/result"
+}
+```
+
+The answer is **202** for a new job and **200** for one that already exists (see Deduplication). A `Location` header carries the status URL. When more than `MAX_ASYNC_JOBS` jobs are queued or running, the answer is **503** with `Retry-After`.
+
+**Poll**
+
+```bash
+curl "http://localhost:9000/jobs/9f8c1d0e4b7a42f38e5c6d7a8b9c0d1e"
+```
+
+Status is one of:
+
+| Status | Meaning |
+|---|---|
+| `queued` | Accepted, waiting for room in the pipeline. |
+| `running` | In a stage. |
+| `done` | The result is ready. |
+| `error` | The run failed; `error` says why. |
+| `cancelled` | Cancelled through `DELETE`. |
+| `interrupted` | The service restarted while the job was in flight. Submit it again. |
+
+`progress.stage` is the stage now running (`whisper`, `align`, `diarize`, or `pipeline` with the replicate strategy) and is exact. `progress.fraction` is an estimate from the stage weights and the measured throughput, which is why `fraction_estimated` is reported beside it. It reads `1.0` with `fraction_estimated` false once the job is done.
+
+`poll_after_seconds` is a suggested wait, and the same number is sent as `Retry-After` while a job is unfinished.
+
+**Fetch the result**
+
+```bash
+curl "http://localhost:9000/jobs/9f8c1d0e4b7a42f38e5c6d7a8b9c0d1e/result?output_format=srt"
+```
+
+The body and the `X-Diarization-Status` header are those of the synchronous endpoints. While the job is unfinished the answer is **202** with the status body and `Retry-After`; for a job that ended without a result it is **409**; for a job that is unknown or has expired it is **404**.
+
+A finished result stays fetchable for `JOB_RESULT_TTL_SECONDS` and is then removed with its directory.
+
+**Errors**
+
+A failed job carries an object, so a client can decide whether to try again:
+
+```json
+{"code": "out_of_memory", "message": "CUDA out of memory", "retryable": true}
+```
+
+| Code | Retryable |
+|---|---|
+| `audio_too_long`, `file_too_large`, `decode_failed`, `invalid_request` | No |
+| `out_of_memory`, `unavailable`, `stage_failed`, `interrupted`, `internal` | Yes |
+
+**Deduplication**
+
+A submit that matches a job which is queued, running or finished returns that job id with `"deduplicated": true` instead of starting a second run. Two submits match when the transcription parameters are equal and either the uploaded bytes hash to the same value or the same `Idempotency-Key` header was sent:
+
+```bash
+curl -X POST "http://localhost:9000/jobs" \
+  -H "Idempotency-Key: recording-5182" \
+  -F "audio_file=@meeting.mp3"
+```
+
+With a key, the key stands in for the content hash, so re-encoding the same recording still attaches to the first job. A key that stays the same while the audio changes also attaches to the first job, so the key has to change when the audio does. Changed parameters always start a new job, so reprocessing with other settings never returns the earlier result. A job that failed, was cancelled or was interrupted is not reused.
+
+**Cancel**
+
+```bash
+curl -X DELETE "http://localhost:9000/jobs/9f8c1d0e4b7a42f38e5c6d7a8b9c0d1e"
+```
+
+A queued job is dropped, and for a running job the stage call is cancelled, which releases the GPU once the stage returns. A job that finished between the poll and the cancel has its stored transcript removed. The answer carries the job's final state.
+
+**Settings**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ASYNC_JOBS_ENABLED` | `true` | When false, every `/jobs` path answers 404 and the capability is advertised as absent. |
+| `MAX_ASYNC_JOBS` | `16` | Jobs queued or running at once (`0` for no limit). Further submits are refused with 503. |
+| `JOB_RESULT_TTL_SECONDS` | `JOB_TTL_SECONDS` (86400) | How long a finished result stays fetchable. |
+| `JOBS_LIST_ENABLED` | `false` | Whether `GET /jobs` lists job ids. A listing makes the ids enumerable, and an id is the only gate on its transcript. The counts in `/health` carry no ids and are unaffected. |
+
+Admission control still governs the pipeline: a job waits for `MAX_INFLIGHT_AUDIO_SECONDS` without a deadline, because `MAX_ASYNC_JOBS` bounds the backlog instead. Synchronous requests keep the queue bounds and `QUEUE_WAIT_TIMEOUT_SECONDS`.
+
+`MAX_ASYNC_JOBS` also sets the disk the backlog can hold. Decoding happens at submit, so a queued job keeps its decoded audio, about 115 MB per hour of it, until the job ends. At the default of 16 jobs of 8 hours each, that is about 15 GB under `JOB_DIR`. A finished job keeps only its transcript and its state, which are small, until `JOB_RESULT_TTL_SECONDS` passes. `HEALTH_MIN_DISK_FREE_MB` makes `/health` report 503 before the directory fills.
+
+**Detecting the surface**
+
+`/health` and `/` report what this build offers:
+
+```json
+{"capabilities": {"async_jobs": true, "jobs_api_version": 1, "dedupe": true,
+                  "idempotency_key": true, "progress": true, "cancel": true,
+                  "list_jobs": false, "job_result_ttl_seconds": 86400,
+                  "max_async_jobs": 16}}
+```
+
+`/health` also reports `jobs` with the counts of jobs known, active, queued and running. Queue state for deciding whether to submit is in the existing `admission` block.
+
 ### Advanced Speaker Diarization Features
 
 #### Native Faster-Whisper Decode Per VAD Chunk
@@ -491,6 +623,27 @@ DIARIZE_FILL_NEAREST=true
 
 These are global settings applied when the pipeline loads. Invalid or unrecognised keys are logged and ignored rather than failing diarization, so the pipeline always falls back to defaults if an override cannot be applied. To find the best value for your audio without restarting the service, use the sweep script described below.
 
+#### Reducing Text Invented in Silence and Noise
+
+Text such as "Thank you." sometimes appears in quiet stretches of a transcript. It is invented by Whisper from background noise that is passed to the model as speech. Which parts of the audio are passed to Whisper is decided by voice activity detection (VAD), which can be adjusted with the settings below. Their defaults match WhisperX's own defaults. In the default `batched` decoder mode, Whisper's `no_speech_threshold`, `log_prob_threshold` and `compression_ratio_threshold` do not alter decoding, so VAD is the setting that acts on noise there.
+
+| Variable | Effect | Typical values |
+|----------|--------|----------------|
+| `VAD_METHOD` | The VAD model. | `pyannote` (default), `silero` |
+| `VAD_ONSET` | Speech probability above which a stretch is treated as speech. With a higher value, more noise is kept away from Whisper; with too high a value, quiet or distant speech is also lost. | `0.5` (default) to `0.8` |
+| `VAD_OFFSET` | Probability below which speech is treated as ended. | `0.363` (default) |
+
+```bash
+# Keep a noisy floor in quiet stretches away from Whisper
+VAD_ONSET=0.8
+# or
+VAD_METHOD=silero
+```
+
+I tested these settings on speech with 45-second gaps of silence, low room tone, hum, clicks, distant voices, and a noise floor raised by a recorder's automatic gain control. With the defaults, "Thank you." appeared only in the gaps with the raised noise floor. That text was removed with `VAD_ONSET=0.8` and with `VAD_METHOD=silero`, but not with `0.6` or `0.7`. With either setting, about a tenth of the wording elsewhere differs from the default, because the speech is divided into chunks at different points. At `0.8`, a few percent of quiet real speech was also lost, and with `silero` more of the distant voices were transcribed. In silence, low room tone, hum and clicks, no text appeared with any setting.
+
+The settings are read when the model is loaded, so the service must be restarted after a change. Invalid values prevent startup. They apply to the Whisper backend only. `VAD_CHUNK_SIZE` and the full validation rules are described in the environment reference below.
+
 #### Sweeping Parameters on Your Own Audio
 
 `tests/diarize_sweep.py` runs diarization on one file across several settings and reports, per config, the number of speakers, turns, and a turn timeline, so you can see which value recovers your missing turns. It isolates the diarizer (no transcription), so it is fast. Run it as a one-off container so it does not disturb a running service:
@@ -539,7 +692,6 @@ curl -X POST "http://localhost:9000/asr?language=en&hotwords=Speakr,CTranslate2,
 | CTranslate2 | ctranslate2 | CTranslate2 | CTranslate2 |
 | PyAnnote | PnNote | PyAnnote | PyAnnote |
 | Speakr | Speaker | Speaker | Speakr |
-
 `hotwords` alone fixes most spelling issues. Words that sound identical to common English words (like "Speakr" vs "Speaker") may need `initial_prompt` as well to provide enough context for the model to override its default.
 
 The OpenAI-compatible endpoints (`/v1/audio/transcriptions`) also support a `hotwords` form field. If only `prompt` is provided, it is used as hotwords.
@@ -652,6 +804,19 @@ PRELOAD_MODEL=large-v3
 # Maximum file size in MB (prevents out-of-memory errors)
 # Default 1GB, adjust lower for GPUs with <16GB VRAM
 MAX_FILE_SIZE_MB=1000
+
+# Long files and overload (all 0 = off). See "Long Files, Overload and
+# Self-Healing" below.
+# MAX_AUDIO_SECONDS=0
+# MAX_INFLIGHT_AUDIO_SECONDS=0
+# MAX_QUEUED_AUDIO_SECONDS=0
+# MAX_QUEUED_REQUESTS=0
+# QUEUE_WAIT_TIMEOUT_SECONDS=0
+
+# Asynchronous jobs (POST /jobs). See "Asynchronous Jobs" above.
+# ASYNC_JOBS_ENABLED=true
+# MAX_ASYNC_JOBS=16
+# JOB_RESULT_TTL_SECONDS=86400
 
 # Idle model eviction (default disabled). When > 0, Whisper models that have
 # not served a request in this many seconds are unloaded from memory by a
@@ -960,7 +1125,24 @@ ALIGN_NUM_REPLICAS=1    ALIGN_GPU_FRACTION=1.0
 DIARIZE_NUM_REPLICAS=1  DIARIZE_GPU_FRACTION=1.0
 ```
 
-When running in Ray mode, the Ray Dashboard is available at `http://localhost:8265` for monitoring deployments, replicas, and request metrics.
+When running in Ray mode, the Ray Dashboard is available at `http://localhost:8265` on the Docker host for monitoring deployments, replicas, and request metrics.
+
+##### Ray Dashboard Access
+
+Jobs submitted through the Ray Dashboard are executed as code inside the container. For this reason, the dashboard is not reachable by default: it listens only inside the container. To use it, set `RAY_DASHBOARD_HOST=0.0.0.0` in `.env` and recreate the container. Port 8265 is published on `127.0.0.1` only in the Compose files, so the dashboard can then be opened at `http://localhost:8265` on the Docker host. To open it from another machine, use an SSH tunnel to the Docker host:
+
+```bash
+ssh -L 8265:localhost:8265 user@docker-host
+# then open http://localhost:8265 in a local browser
+```
+
+Ray token authentication is enabled by default, and the token is requested when the dashboard is opened. A new token is generated each time the container starts; it can be read with:
+
+```bash
+docker exec whisperx-asr-api cat /root/.ray/auth_token
+```
+
+`RAY_DASHBOARD_PORT` changes the host port. Publishing the dashboard on all interfaces (for example `"8265:8265"` in an override file) is not recommended unless access is also restricted by a firewall or an authenticating reverse proxy.
 
 ##### GPU Pinning
 
@@ -981,6 +1163,82 @@ Then start with:
 ```bash
 docker compose -f docker-compose.dev.yml -f docker-compose.dev.local.yml up -d
 ```
+
+### Long Files, Overload and Self-Healing
+
+Each request gets a working directory under `JOB_DIR`. The upload is copied there in 1 MB chunks, and `MAX_FILE_SIZE_MB` is checked during the copy (and from the `Content-Length` header, before the body is read). The file is then decoded once, in a background ffmpeg process, to 16 kHz mono 16-bit PCM. Each pipeline stage reads that file; the samples are identical to `whisperx.load_audio()` on the original upload. In Ray Serve mode, the audio therefore never enters the Ray object store, and the size of `/dev/shm` no longer limits how much audio can be in progress. The directory is removed when the request ends, also after errors and client disconnects. Directories and temp uploads left over from a crash are removed at container start.
+
+#### Admission Control
+
+The audio in progress can be limited by duration. All limits are off by default, so existing setups behave as before.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_AUDIO_SECONDS` | `0` (off) | Longest file accepted. A longer file gets **413** with `"audio too long"` (OpenAI endpoints: code `audio_too_long`). |
+| `MAX_INFLIGHT_AUDIO_SECONDS` | `0` (off) | Total audio seconds in the pipeline at once. Further requests are held in a first-in, first-out queue. A single file longer than this limit is still admitted when nothing else is in progress. |
+| `MAX_QUEUED_REQUESTS` | `0` (no limit) | Requests allowed to wait. |
+| `MAX_QUEUED_AUDIO_SECONDS` | `0` (no limit) | Audio seconds allowed to wait. |
+| `QUEUE_WAIT_TIMEOUT_SECONDS` | `0` (no limit) | Longest wait for admission. |
+
+When the queue is full or the wait times out, the response is **503** with a `Retry-After` header (an estimate from the measured throughput, 30 to 3600 seconds) and a JSON body:
+
+```json
+{"error": "busy", "reason": "queue_full", "retry_after": 240,
+ "queue": {"inflight_requests": 2, "inflight_audio_seconds": 21600.0,
+           "queued_requests": 4, "queued_audio_seconds": 30000.0,
+           "estimated_wait_seconds": 240, "admission_rejections_total": 7}}
+```
+
+Wait for `Retry-After` before sending the file again. After giving up on a long request, do not resend it at once: work already started on the GPU is not interrupted.
+
+The duration used for admission is read with `ffprobe` before decoding, so a rejected file is never decoded. The limits apply per server process (simple mode) or per ingress replica (Ray Serve mode, one replica).
+
+#### Health and Restarts
+
+`GET /health` is **200** (`"status": "healthy"`) when the service can take work and **503** (`"status": "degraded"`, with a `reasons` list) when:
+
+- free space on `/dev/shm` or on `RAY_TMPDIR` is below `HEALTH_MIN_SHM_FREE_PCT` percent (Ray Serve mode),
+- free disk space at `JOB_DIR` is below `HEALTH_MIN_DISK_FREE_MB`,
+- a pipeline stage gives no answer to a ping within `HEALTH_STAGE_TIMEOUT_SECONDS` (Ray Serve mode). A stage whose request slots are all busy is not pinged and counts as working.
+
+A full admission queue is reported under `admission` (`"saturated": true`), but it is not a reason for 503. `GET /` stays a plain liveness check.
+
+The Docker healthcheck fails on any status other than 200. An `unhealthy` container is never restarted by Docker, so the service is run under a small watchdog (`app/watchdog.py`). `/health` is polled every `WATCHDOG_INTERVAL_SECONDS`. After `WATCHDOG_FAILURES` consecutive failed checks, or when `/dev/shm` stays above `WATCHDOG_SHM_MAX_USED_PCT` for `WATCHDOG_SHM_FAILURES` checks, the service is stopped and the container exits with status 1. With `restart: unless-stopped` (as in the Compose files) or `--restart unless-stopped`, a fresh container is then started, with an empty `/dev/shm`. Failed checks count only after the first healthy answer, so a long first start (model downloads) cannot cause a restart. `docker stop` works as before.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `JOB_DIR` | `/tmp/whisperx-jobs` | Per-request working files. Point it at a volume with free space for long files (about 115 MB per hour of audio, plus the upload). |
+| `JOB_TTL_SECONDS` | `86400` | Age after which a leftover job directory is removed at startup. |
+| `HEALTH_MIN_SHM_FREE_PCT` | `5` | 0 turns the check off. |
+| `HEALTH_MIN_DISK_FREE_MB` | `500` | 0 turns the check off. |
+| `HEALTH_STAGE_TIMEOUT_SECONDS` | `5` | Ping timeout per stage. |
+| `WATCHDOG_ENABLED` | `true` | `false` keeps only signal forwarding. |
+| `WATCHDOG_INTERVAL_SECONDS` | `30` | Time between checks. |
+| `WATCHDOG_FAILURES` | `6` | Consecutive failed checks before exit (about 3 minutes). |
+| `WATCHDOG_TIMEOUT_SECONDS` | `10` | Timeout of one check. |
+| `WATCHDOG_SHM_MAX_USED_PCT` | `98` | `/dev/shm` use that counts as full. |
+| `WATCHDOG_SHM_FAILURES` | `4` | Consecutive checks with full `/dev/shm` before exit. |
+| `DIARIZE_ON_ERROR` | `flag` | `flag`: after a failed diarization, the transcript is still returned, without speakers, with `"diarization": {"status": "failed", "error": ...}` in the JSON and an `X-Diarization-Status: failed` header. `fail`: the request ends with a 500 error. |
+
+When diarization is requested, the JSON response of `/asr` has a `diarization` field (`"status"` is `ok`, `failed` or `unavailable` when `HF_TOKEN` is not set), and every output format has the `X-Diarization-Status` header. A CUDA out-of-memory error during diarization is retried once after the GPU cache is freed.
+
+#### Ray Serve Memory Layout
+
+In Ray Serve mode, only the Ray object store is in `/dev/shm`. Ray's session files and logs are in `RAY_TMPDIR` (a 2 GB tmpfs at `/ray-tmp` in the Compose files), with log rotation at `RAY_ROTATION_MAX_BYTES` (50 MB) and `RAY_ROTATION_BACKUP_COUNT` (1). Objects spill to `RAY_SPILL_DIR` on disk (`/.cache/ray-spill`, in the cache volume). A full log directory therefore cannot fill shared memory, and spilling frees shared memory.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RAY_OBJECT_STORE_MEMORY` | `4000000000` | Object store size in bytes; keep it well below `shm_size`. |
+| `RAY_TMPDIR` | `/ray-tmp` | Ray session files and logs. Without the tmpfs mount, the directory is on the container's disk. |
+| `RAY_SPILL_DIR` | `/.cache/ray-spill` | Object spilling target. |
+| `RAY_ROTATION_MAX_BYTES` | `52428800` | Size of one Ray log file before rotation. |
+| `RAY_ROTATION_BACKUP_COUNT` | `1` | Rotated copies kept per log file. |
+| `STAGE_MAX_ONGOING_REQUESTS` | `2` | Requests each split-strategy stage replica accepts at once. |
+| `PIPELINE_MAX_ONGOING_REQUESTS` | `5` | The same for replicate-strategy replicas. |
+
+In each stage replica, one item at a time is processed in a worker thread. Replica health checks and pings are therefore answered during long calls, and a long alignment or diarization is not cut short by a replica restart.
+
+If you run `docker run` without Compose, add `--shm-size=8g --tmpfs /ray-tmp:size=2g,exec --restart unless-stopped` for Ray Serve mode.
 
 ### Model Selection
 
@@ -1103,7 +1361,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-**Note:** When using Ray Serve mode, Docker Compose is configured with `shm_size: 8g` for Ray's shared memory object store. The Ray Dashboard is exposed on port 8265.
+**Note:** When using Ray Serve mode, Docker Compose is configured with `shm_size: 8g` for Ray's shared memory object store. The Ray Dashboard is off by default and, when enabled, published on `127.0.0.1:8265` only (see [Ray Dashboard Access](#ray-dashboard-access)).
 
 ## Monitoring and Logs
 
@@ -1126,14 +1384,20 @@ docker logs whisperx-asr-api
 # Check service health
 curl http://localhost:9000/health
 
-# Response:
+# Response (shortened):
 {
   "status": "healthy",
   "device": "cuda",
   "loaded_models": ["large-v3"],
-  "serve_mode": "ray"
+  "serve_mode": "ray",
+  "reasons": [],
+  "stages": {"whisper": {"ok": true, "busy": false}, "align": {"ok": true}, "diarize": {"ok": true}},
+  "resources": {"/dev/shm": {"free_pct": 99.9}, "/tmp/whisperx-jobs": {"free_mb": 51200.0}},
+  "admission": {"inflight_requests": 0, "queued_requests": 0, "saturated": false}
 }
 ```
+
+The status code is 503 (`"status": "degraded"`) when shared memory or disk is low or a stage does not answer; `reasons` lists why. See [Health and Restarts](#health-and-restarts) for the thresholds and the watchdog that restarts an unhealthy container.
 
 ### Prometheus Metrics
 
@@ -1168,8 +1432,8 @@ read 0 (or be missing) in Ray Serve mode. These counters and gauges are
 per-process; without `prometheus_client` multi-process mode the ingress'
 registry never sees the replica's events. HTTP-level metrics (request
 counts, durations, audio sizes) are accurate in both modes because they
-are recorded inside the ingress handler. Use the Ray Dashboard at port
-8265 for per-replica state, and tail `serve/replica_*` log files for
+are recorded inside the ingress handler. Use the Ray Dashboard (`http://localhost:8265`
+on the Docker host) for per-replica state, and tail `serve/replica_*` log files for
 eviction events. Multi-process metrics support is a planned follow-up.
 
 In simple mode (`SERVE_MODE=simple`) all metrics including the eviction
@@ -1193,8 +1457,9 @@ nvidia-smi -l 1
 # Docker container stats
 docker stats whisperx-asr-api
 
-# Ray Dashboard (Ray mode only)
-# Open http://localhost:8265 in your browser
+# Ray Dashboard (Ray mode only, localhost on the Docker host)
+# Open http://localhost:8265 in a browser on the Docker host,
+# or through an SSH tunnel: ssh -L 8265:localhost:8265 user@docker-host
 ```
 
 ## Offline Use
@@ -1345,6 +1610,10 @@ environment:
 
 See [WhisperX Issue #1304](https://github.com/m-bain/whisperX/issues/1304) for more details.
 
+### API Returns 503 Errors
+
+A 503 with a `Retry-After` header and `"error": "busy"` means the admission queue is full ([Admission Control](#admission-control)); retry after the given number of seconds. A 503 with `"error": "unavailable"` means the Ray object store, the disk or a stage replica failed for that request; the request can be retried, and `GET /health` shows whether the service is degraded. A container that stays degraded is restarted (see [Health and Restarts](#health-and-restarts)).
+
 ### API Returns 500 Errors
 
 **Check logs:**
@@ -1375,6 +1644,8 @@ If exposing to a network:
 - Use firewall rules to restrict access
 - Consider putting behind a reverse proxy
 - Store HF_TOKEN securely (use `.env` file, not hardcoded)
+
+Because there is no authentication, a job id is the only thing standing between a request and the transcript it belongs to. Ids are 128 random bits. `GET /jobs` would make them enumerable, so that listing is off unless `JOBS_LIST_ENABLED` is set; the job counts in `/health` carry no ids. Set `ASYNC_JOBS_ENABLED=false` to remove the API altogether, and put the service behind a proxy that authenticates.
 
 ## Maintenance
 
@@ -1473,6 +1744,85 @@ For issues and questions:
 
 ## Changelog
 
+### v0.4.9 (2026-11-24)
+
+- Merge upstream v0.5.0, including upstream v0.4.3 and v0.4.4. The upstream notes below describe the merged features, fixes, settings and upgrade steps.
+- Add the asynchronous job API, admission control by audio duration, per-request job files, health evaluation with an in-container watchdog, diarization failure reporting, and the updated web stack and dependency floors.
+- Keep the fork's VAD implementation: explicit defaults, `VAD_CHUNK_SIZE`, and startup validation. Upstream's separate VAD settings code is not used, so invalid VAD values still prevent startup.
+- Preserve Egyptian Turbo support, the native decoder, decoder thresholds and decoder experiment controls.
+
+### Upstream v0.5.0 (2026-11-13)
+
+**Upgrade notes**
+
+- No configuration changes are required. The new limits are off by default, and responses for admitted requests are unchanged except for the new `diarization` field and `X-Diarization-Status` header when diarization is requested.
+- The asynchronous job API is new and is on by default. The existing endpoints are unchanged, so a client that does not use `/jobs` is unaffected. Set `ASYNC_JOBS_ENABLED=false` to leave the paths answering 404.
+- `/health` and `/` gained a `capabilities` object, and `/health` gained `jobs` counts. Both are additions; every field earlier versions answered with is still present.
+- Because the service has no authentication, a job id is the only gate on the transcript it belongs to. `GET /jobs` would make the ids enumerable, so it answers 404 unless `JOBS_LIST_ENABLED=true`. See "Security Notes".
+- Compose files from earlier releases: to use the new Ray Serve memory layout, add the `tmpfs` entry for `/ray-tmp` from the current `docker-compose.yml`. Without it, Ray's session files and logs are on the container's disk.
+- The container now exits after sustained failed health checks so that the restart policy can start a fresh one. Set `WATCHDOG_ENABLED=false` to keep the previous behaviour.
+- `/health` is 503 when the service is degraded. Monitors that only check for a response should accept that 503 means a problem.
+
+**New features**
+
+- **Asynchronous jobs:** `POST /jobs` returns a job id at once and the transcription continues on the server, so a client timeout or a dropped connection no longer loses the work. `GET /jobs/{id}` reports status and progress, `GET /jobs/{id}/result` returns the transcription in any of the output formats, and `DELETE /jobs/{id}` cancels a job or drops a finished transcript. Job state is kept beside the decoded audio, so jobs that were in flight when the service restarted are reported as `interrupted` instead of disappearing. See "Asynchronous Jobs".
+- **Identical submits are not run twice:** a submit matching a job that is queued, running or finished returns that job id with `deduplicated` set. Matching is on the uploaded bytes and the transcription parameters, or on an `Idempotency-Key` header and those parameters.
+- **A failed job reports a code:** `error` carries `code`, `message` and `retryable`, so a client can tell `audio_too_long` from `out_of_memory`.
+- **Capability advertisement:** `/health` and `/` report a `capabilities` object, so a client can use the job API where it exists and the synchronous endpoints elsewhere.
+
+**Fixes**
+
+- **Long files no longer fill `/dev/shm` in Ray Serve mode:** the decoded audio was passed to each stage through the Ray object store (three copies per request with the split strategy). With a few concurrent multi-hour files, `/dev/shm` filled up, requests failed with "object store is full" or "local disk is full", and the service could stay unusable until a manual restart. The decoded audio is now read from a per-request file in each stage.
+- **Uploads are streamed to disk:** the whole upload was read into memory before `MAX_FILE_SIZE_MB` was checked. The limit is now applied while the file is copied, and from `Content-Length` before the body is read.
+- **Decoding no longer blocks the server:** ffmpeg was run synchronously in the request handler, so `/health` and every other request stalled for the duration of each decode (about 25 seconds for a 6-hour file). Decoding is now done in a background process.
+- **Long stage calls no longer block replica health checks:** stage work is done in a worker thread, so a single alignment or diarization call longer than the 300-second health-check timeout is not cut short by a replica restart.
+- **Ray logs and spilled objects are kept out of `/dev/shm`:** session files and logs are in `RAY_TMPDIR` with log rotation, and objects spill to disk.
+- **Leftover temp files are removed:** uploads left in the temp directory by a crash are removed at container start.
+- **The Docker healthcheck fails on non-200 answers:** any HTTP response, including 500 and 503, counted as healthy.
+- **Failed diarization is reported:** after a diarization error (for example CUDA out of memory), the transcript was returned without speakers and without any sign of the failure. The failure is now marked in the response, and an out-of-memory error is retried once.
+- **Ray errors map to 503:** object store full, out of disk and replica failures are answered with 503 and `Retry-After` instead of 500.
+- **Replicate strategy on CPU:** a GPU was requested for the full-pipeline replica even with `DEVICE=cpu`, so the replica could not start on a machine without one.
+
+**New settings**
+
+- Asynchronous jobs: `ASYNC_JOBS_ENABLED` (default `true`), `MAX_ASYNC_JOBS` (default 16), `JOB_RESULT_TTL_SECONDS` (default `JOB_TTL_SECONDS`).
+- Admission control: `MAX_AUDIO_SECONDS`, `MAX_INFLIGHT_AUDIO_SECONDS`, `MAX_QUEUED_AUDIO_SECONDS`, `MAX_QUEUED_REQUESTS`, `QUEUE_WAIT_TIMEOUT_SECONDS` (all off by default).
+- Job files: `JOB_DIR`, `JOB_TTL_SECONDS`.
+- Health and watchdog: `HEALTH_MIN_SHM_FREE_PCT`, `HEALTH_MIN_DISK_FREE_MB`, `HEALTH_STAGE_TIMEOUT_SECONDS`, `WATCHDOG_ENABLED`, `WATCHDOG_INTERVAL_SECONDS`, `WATCHDOG_FAILURES`, `WATCHDOG_TIMEOUT_SECONDS`, `WATCHDOG_SHM_MAX_USED_PCT`, `WATCHDOG_SHM_FAILURES`.
+- Ray Serve: `RAY_TMPDIR`, `RAY_SPILL_DIR`, `RAY_ROTATION_MAX_BYTES`, `RAY_ROTATION_BACKUP_COUNT`, `STAGE_MAX_ONGOING_REQUESTS` (default 2; it was Ray's default of 5), `PIPELINE_MAX_ONGOING_REQUESTS`.
+- Diarization: `DIARIZE_ON_ERROR`.
+- Metrics: `whisperx_inflight_audio_seconds`, `whisperx_queued_requests`, `whisperx_queued_audio_seconds`, `whisperx_admission_rejections_total`.
+
+### Upstream v0.4.4 (2026-10-23)
+
+**Upgrade notes**
+
+- No configuration changes are required. Existing model cache volumes are reused without a new download, and transcripts, speaker labels and word timestamps on the test recordings are identical to v0.4.3.
+- Ray Serve mode: the Ray Dashboard stays unreachable by default, as in earlier releases. Compose files from earlier releases publish port 8265 on all interfaces; before enabling the dashboard with `RAY_DASHBOARD_HOST=0.0.0.0`, change that line to the `127.0.0.1` mapping in the current `docker-compose.yml`.
+- Multipart limits of the updated web stack: a request with a form field larger than 1 MB, or with more than 1000 fields or files, receives a 400 response. Uploaded audio files are not affected by the 1 MB limit; `MAX_FILE_SIZE_MB` still applies to them.
+- Newer releases of transformers (5.20), huggingface_hub (2.3) and CTranslate2 (4.8.3) are included in the image. The PyTorch version is unchanged.
+
+**Security**
+
+- **Web stack updated for known vulnerabilities:** FastAPI 0.104.1 is replaced by 0.162.0, Starlette 0.27.0 by 1.7.0 (minimum 1.3.1), python-multipart 0.0.6 by 0.0.32, Uvicorn 0.24.0 by 0.54.0 and Pydantic 2.5.0 by 2.14.1. Fixes for the Starlette and python-multipart advisories on multipart parsing (denial of service and arbitrary file write, including CVE-2024-47874 and CVE-2026-24486) are included. Malformed multipart requests receive a 400 response, as do requests with a form field larger than 1 MB or with more than 1000 fields or files. No changes to the request or response format were needed.
+- **Minimum versions for dependencies with advisories:** Ray `>=2.56.0`, anyio `>=4.14.2`, urllib3 `>=2.8.0`, aiohttp `>=3.14.4`, nltk `>=3.10.3`, msgpack `>=1.2.1`, fsspec `>=2026.6.0`, lightning `>=2.6.6`, certifi `>=2026.10.19` and virtualenv `>=21.14.9`. Ubuntu security updates (including openssl 3.0.2-0ubuntu1.30) are applied during the build. The PyTorch versions are unchanged.
+- **Ray Dashboard bound to localhost:** port 8265 is published on `127.0.0.1` only in the Compose files, since jobs submitted through the dashboard are executed as code inside the container. The dashboard remains unreachable by default, as in earlier releases, and is enabled with `RAY_DASHBOARD_HOST=0.0.0.0`. Ray token authentication, enabled by default in current Ray releases, also applies to the dashboard. See [Ray Dashboard Access](#ray-dashboard-access) for SSH tunnel access and the token.
+
+**Fixes**
+
+- **Ray Serve HTTP port set explicitly:** `RAY_SERVE_DEFAULT_HTTP_PORT` is ignored by Ray 2.59, and with the Ray update the API would have started on port 8000 instead of 9000 in Ray Serve mode. The HTTP address is now passed to `serve.start()`.
+- **Ray Dashboard can be opened through the published port:** in earlier images, the dashboard was bound to the container's loopback interface and could not be opened from the host, although port 8265 was published. It can now be enabled with `RAY_DASHBOARD_HOST=0.0.0.0`.
+
+**Known remaining findings**
+
+- Pillow 12.3.0 has advisories fixed in Pillow 13.0.0, which requires Python 3.11. The image uses the Python 3.10 of Ubuntu 22.04, so this update requires a change of base image and is left for a later release.
+- Ray 2.59.0, the latest release, bundles aiohttp 3.14.3 for its runtime environment agent and Jackson 2.18.8 in its Java JAR; these copies are updated only with a Ray release. pip 26.2.2, the latest release, vendors msgpack 1.1.2, urllib3 2.7.0 and setuptools 70.3.0; these are used only when packages are installed.
+
+### Upstream v0.4.3 (2026-10-11)
+
+**Improvements**
+
+- **Optional VAD settings for text invented in silence and noise (Speakr #418):** `VAD_METHOD` (`pyannote` or `silero`), `VAD_ONSET` and `VAD_OFFSET` are passed to WhisperX when set. Text such as "Thank you." is invented by Whisper from background noise that is passed to the model as speech. In tests, it was removed with `VAD_ONSET=0.8` or `VAD_METHOD=silero`, each with the costs described in "Reducing Text Invented in Silence and Noise". Without these settings, the model is loaded as before, and the output was identical to v0.4.2 on all test files.
 ### v0.4.8 (2026-11-11)
 
 - Add opt-in Egyptian Turbo support to both normal image variants without changing model or tuning defaults.
