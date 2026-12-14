@@ -542,9 +542,18 @@ every outer VAD chunk. Neither scope accumulates decoded history across chunks.
 `WHISPER_NATIVE_CONDITION_ON_PREVIOUS_TEXT` controls conditioning only within
 each native call. Hotwords continue to apply to every native chunk.
 
+A sampled fallback decode (temperature above `0`) can return segment timestamps
+that collapse or run backwards. The same audio can then fail on one run and pass
+on the next. When a chunk fails at `timestamp_validation` or `timestamp_clamping`,
+the service decodes that chunk once more with temperature `0` only and keeps the
+other options. The warning log names the stage and reason, and
+`whisperx_decode_retries_total` counts the retry. Nothing from the failed attempt
+is kept. A decode already configured as `WHISPER_NATIVE_TEMPERATURES=0` is not
+retried.
+
 Native decode failures log the stage, chunk index, segment index when available,
 and a controlled reason without prompt text, audio, or arbitrary exception
-messages. A failed chunk still fails the whole file; the service does not
+messages. A chunk that still fails fails the whole file; the service does not
 skip it or return a partial transcript.
 
 #### ASR VAD and Speaker Diarization Are Separate
@@ -1193,6 +1202,12 @@ Wait for `Retry-After` before sending the file again. After giving up on a long 
 
 The duration used for admission is read with `ffprobe` before decoding, so a rejected file is never decoded. The limits apply per server process (simple mode) or per ingress replica (Ray Serve mode, one replica).
 
+#### Host Memory Between Jobs
+
+glibc keeps memory that the pipeline has freed, so without help the process stays at each job's peak RAM. A long job that follows other jobs then starts on that higher baseline and can cross the container memory limit. In simple mode, the service runs a garbage collection and `malloc_trim(0)` after every pipeline call and after the idle model sweep unloads a model. Each release logs a line such as `Host memory released after pipeline call: RSS 3100 MiB -> 1600 MiB`.
+
+The images also set `MALLOC_ARENA_MAX=2`, which stops each worker thread from keeping its own heap. Override it in the container environment to change the cap. Ray Serve replicas do not run the release step.
+
 #### Health and Restarts
 
 `GET /health` is **200** (`"status": "healthy"`) when the service can take work and **503** (`"status": "degraded"`, with a `reasons` list) when:
@@ -1415,14 +1430,17 @@ curl http://localhost:9000/metrics
 
 | Metric | Type | Notes |
 |--------|------|-------|
-| `whisperx_requests_total{endpoint,status}` | Counter | `status` is `ok`, `http_<code>`, or `error` |
+| `whisperx_requests_total{endpoint,status}` | Counter | `status` is `ok`, `http_<code>`, or `error`. `POST /jobs` counts each submit by its HTTP status (`http_202` when accepted), not the job's outcome. |
 | `whisperx_request_duration_seconds{endpoint}` | Histogram | End-to-end handler time |
 | `whisperx_active_transcriptions` | Gauge | In-flight `/asr` requests |
 | `whisperx_loaded_models` | Gauge | Whisper models currently in cache |
 | `whisperx_model_evictions_total{model}` | Counter | Models unloaded by the idle-eviction sweep |
 | `whisperx_audio_duration_seconds` | Histogram | Submitted audio duration |
 | `whisperx_audio_size_megabytes` | Histogram | Submitted file size |
-| `whisperx_vram_allocated_bytes` | Gauge | CUDA `memory_allocated()` (0 on CPU) |
+| `whisperx_vram_allocated_bytes` | Gauge | CUDA `memory_allocated()` (0 on CPU). Counts PyTorch memory only, not the CTranslate2 Whisper model; use `nvidia-smi` for total GPU use. |
+| `whisperx_decode_chunks_total{mode}` | Counter | Native decode chunk attempts |
+| `whisperx_decode_failures_total{mode}` | Counter | Native decode chunks that failed the file |
+| `whisperx_decode_retries_total{mode}` | Counter | Native chunks decoded again at temperature `0` after bad timestamps |
 | `whisperx_service_info` | Info | Static labels: version, device, compute_type, serve_mode |
 
 **Ray Serve caveat:** `/metrics` is served by the ingress process. Whisper
@@ -1743,6 +1761,12 @@ For issues and questions:
 - **Docker WhisperX:** [jim60105/docker-whisperX](https://github.com/jim60105/docker-whisperX)
 
 ## Changelog
+
+### Unreleased
+
+- Decode a native chunk once more at temperature `0` when its sampled decode returns collapsed or reversed timestamps, instead of failing the whole file. Add `whisperx_decode_retries_total`.
+- Return freed host memory after every pipeline call and model eviction (`gc.collect` and `malloc_trim`), and set `MALLOC_ARENA_MAX=2` in the images. Long jobs that follow other jobs no longer start on the previous job's peak RAM.
+- Count simple-mode `POST /jobs` submits in `whisperx_requests_total` and `whisperx_request_duration_seconds`, as Ray Serve mode already did.
 
 ### v0.4.9 (2026-11-24)
 

@@ -59,10 +59,16 @@ WHISPERX_DECODE_FAILURES_TOTAL = Counter(
     "Native Whisper decode chunk failures",
     ["mode"],
 )
+WHISPERX_DECODE_RETRIES_TOTAL = Counter(
+    "whisperx_decode_retries_total",
+    "Native Whisper decode chunks decoded again at temperature 0 after bad timestamps",
+    ["mode"],
+)
 
 # Create the fixed native series before its first decode attempt.
 WHISPERX_DECODE_CHUNKS_TOTAL.labels(mode="native")
 WHISPERX_DECODE_FAILURES_TOTAL.labels(mode="native")
+WHISPERX_DECODE_RETRIES_TOTAL.labels(mode="native")
 
 INFLIGHT_AUDIO_SECONDS = Gauge(
     "whisperx_inflight_audio_seconds",

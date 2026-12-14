@@ -11,6 +11,8 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
+from app.memory import release_host_memory
+
 logger = logging.getLogger(__name__)
 
 
@@ -65,12 +67,25 @@ async def run_in_queue(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any
     try:
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
-            _executor, lambda: fn(*args, **kwargs)
+            _executor, lambda: _run_then_release(fn, args, kwargs)
         )
         return result
     finally:
         _requests_in_flight -= 1
         sem.release()
+
+
+def _run_then_release(fn: Callable[..., Any], args: tuple, kwargs: dict) -> Any:
+    """Run one pipeline call, then give its freed host memory back.
+
+    Runs in the worker thread, so the trim never blocks the event loop.
+    Without it the process keeps each job's peak RSS, and the next long job
+    starts on that higher baseline.
+    """
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        release_host_memory("pipeline call")
 
 
 def get_queue_metrics() -> dict:

@@ -12,6 +12,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import wave
 
@@ -61,6 +62,10 @@ def _start(overrides=()):
             break
     if proc.poll() is not None:
         pytest.fail("stub server exited:\n" + "".join(log[-60:]))
+
+    # Keep reading the server's output: once the pipe buffer is full, its
+    # next log line blocks the server and every later request times out.
+    threading.Thread(target=lambda: proc.stdout.read(), daemon=True).start()
     return proc, f"http://127.0.0.1:{port}"
 
 
@@ -415,3 +420,24 @@ def test_metrics_still_renders(server):
     r = httpx.get(server + "/metrics", timeout=10)
     assert r.status_code == 200
     assert "whisperx_" in r.text
+
+
+def _jobs_requests(url, status):
+    line = f'whisperx_requests_total{{endpoint="/jobs",status="{status}"}} '
+    for row in httpx.get(url + "/metrics", timeout=10).text.splitlines():
+        if row.startswith(line):
+            return float(row[len(line):])
+    return 0.0
+
+
+def test_submits_are_counted_in_the_request_metrics(server):
+    before = _jobs_requests(server, "http_202")
+    r = submit(server, audio=_wav(seconds=2.1, freq=523.0))
+    assert r.status_code == 202, r.text
+    assert _jobs_requests(server, "http_202") == before + 1
+
+
+def test_a_refused_submit_is_counted_by_its_status(short_limit_server):
+    before = _jobs_requests(short_limit_server, "http_413")
+    assert submit(short_limit_server).status_code == 413
+    assert _jobs_requests(short_limit_server, "http_413") == before + 1

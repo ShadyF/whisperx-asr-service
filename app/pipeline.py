@@ -778,6 +778,10 @@ def _eviction_loop():
 
         if evicted_any:
             clear_gpu_memory()
+            # The evicted models' host memory stays in the process until the
+            # malloc heap is trimmed.
+            from app.memory import release_host_memory
+            release_host_memory("model eviction")
 
 
 def load_align_model(language_code: str):
@@ -1012,9 +1016,7 @@ def _native_transcribe(
     # Decode each outer VAD span serially and preserve its internal silence.
     for chunk_index, chunk in enumerate(chunks):
         # Track only controlled diagnostic fields, never raw dependency values.
-        stage = "chunk_validation"
-        reason = "invalid_chunk"
-        segment_index = -1
+        diag = {"stage": "chunk_validation", "reason": "invalid_chunk", "segment_index": -1}
 
         # Count every merged chunk before validating or invoking the decoder.
         prom_metrics.WHISPERX_DECODE_CHUNKS_TOTAL.labels(mode="native").inc()
@@ -1047,62 +1049,35 @@ def _native_transcribe(
                 "word_timestamps": False,
             }
 
-            # Identify immediate decoder failures separately from lazy execution.
-            stage, reason = "decoder_creation", "decoder_error"
-            native_segments, _ = whisper_model.model.transcribe(chunk_audio, **decode_options)
-
-            # Exhaust the lazy generator before another shared-model decode begins.
-            stage, reason = "lazy_iteration", "iteration_error"
-            segment_index = 0
-            decoded_segments = []
-            for native_segment in native_segments:
-                decoded_segments.append(native_segment)
-                segment_index += 1
-
-            # Convert chunk-relative native segments into safe recording timestamps.
-            for segment_index, native_segment in enumerate(decoded_segments):
-                stage, reason = "timestamp_validation", "malformed_segment"
-                text = native_segment.text
-                if not text or not text.strip():
-                    continue
-
-                # Parse timestamps without exposing malformed dependency values.
-                try:
-                    reason = "malformed_timestamp"
-                    local_start = float(native_segment.start)
-                    local_end = float(native_segment.end)
-                except (TypeError, ValueError) as error:
-                    raise ValueError(
-                        "Native Whisper segment has invalid timestamps."
-                    ) from error
-
-                # Distinguish non-finite values from reversed spans without logging values.
-                reason = "nonfinite_timestamp"
-                if not math.isfinite(local_start) or not math.isfinite(local_end):
-                    raise ValueError("Native Whisper segment has non-finite timestamps.")
-                reason = "reversed_timestamp"
-                if local_end < local_start:
-                    raise ValueError(
-                        "Native Whisper segment has a non-finite or reversed span."
-                    )
-
-                # Clamp local timestamps to this outer chunk and prior output.
-                stage, reason = "timestamp_clamping", "collapsed_timestamp"
-                absolute_start = min(
-                    max(chunk_start + local_start, chunk_start), chunk_end
+            # Decode with the configured temperatures first.
+            try:
+                chunk_segments = _native_decode_chunk(
+                    whisper_model, chunk_audio, decode_options,
+                    chunk_start, chunk_end, previous_end, diag,
                 )
-                absolute_end = min(
-                    max(chunk_start + local_end, chunk_start), chunk_end
+            except ValueError:
+                # A sampled fallback (temperature above 0) can emit timestamps
+                # that collapse or run backwards, and the same audio passes on
+                # another run. Beam search at temperature 0 does not sample, so
+                # the chunk is decoded once more that way before the file fails.
+                # Nothing from the failed attempt was kept.
+                if diag["stage"] not in _NATIVE_RETRY_STAGES or decode_options["temperature"] == [0.0]:
+                    raise
+                logger.warning(
+                    "Native Whisper chunk decoded again at temperature 0 stage=%s chunk_index=%d segment_index=%d reason=%s",
+                    diag["stage"], chunk_index, diag["segment_index"], diag["reason"],
                 )
-                absolute_start = max(absolute_start, previous_end)
-                if absolute_end <= absolute_start:
-                    raise ValueError(
-                        "Native Whisper speech segment collapses after timestamp clamping."
-                    )
-                segments.append(
-                    {"start": absolute_start, "end": absolute_end, "text": text}
+                prom_metrics.WHISPERX_DECODE_RETRIES_TOTAL.labels(mode="native").inc()
+                decode_options["temperature"] = [0.0]
+                chunk_segments = _native_decode_chunk(
+                    whisper_model, chunk_audio, decode_options,
+                    chunk_start, chunk_end, previous_end, diag,
                 )
-                previous_end = absolute_end
+
+            # Keep the chunk's segments only once the whole chunk decoded cleanly.
+            segments.extend(chunk_segments)
+            if chunk_segments:
+                previous_end = chunk_segments[-1]["end"]
         except Exception as error:
             # Emit and surface only safe fields when native processing fails.
             prom_metrics.WHISPERX_DECODE_FAILURES_TOTAL.labels(mode="native").inc()
@@ -1113,14 +1088,83 @@ def _native_transcribe(
             )
             logger.error(
                 "Native Whisper decode failed stage=%s chunk_index=%d segment_index=%d reason=%s exception=%s",
-                stage, chunk_index, segment_index, reason, exception_name,
+                diag["stage"], chunk_index, diag["segment_index"], diag["reason"], exception_name,
             )
             raise NativeDecodeError(
-                f"Native decode failed stage={stage} chunk_index={chunk_index} "
-                f"segment_index={segment_index} reason={reason} exception={exception_name}"
+                f"Native decode failed stage={diag['stage']} chunk_index={chunk_index} "
+                f"segment_index={diag['segment_index']} reason={diag['reason']} exception={exception_name}"
             ) from None
 
     return {"segments": segments, "language": effective_language}
+
+
+# Failure stages caused by the decoded text's timestamps, which a
+# deterministic decode of the same chunk can avoid.
+_NATIVE_RETRY_STAGES = frozenset({"timestamp_validation", "timestamp_clamping"})
+
+
+def _native_decode_chunk(
+    whisper_model: Any,
+    chunk_audio: np.ndarray,
+    decode_options: dict,
+    chunk_start: float,
+    chunk_end: float,
+    previous_end: float,
+    diag: dict,
+) -> List[dict]:
+    """Decode one VAD chunk into recording-time segments.
+
+    Raises on the first bad segment and returns nothing partial. `diag` is
+    updated with the current stage, reason and segment index, so the caller
+    can report where a failure happened without exposing dependency values.
+    """
+    # Identify immediate decoder failures separately from lazy execution.
+    diag.update(stage="decoder_creation", reason="decoder_error", segment_index=-1)
+    native_segments, _ = whisper_model.model.transcribe(chunk_audio, **decode_options)
+
+    # Exhaust the lazy generator before another shared-model decode begins.
+    diag.update(stage="lazy_iteration", reason="iteration_error", segment_index=0)
+    decoded_segments = []
+    for native_segment in native_segments:
+        decoded_segments.append(native_segment)
+        diag["segment_index"] += 1
+
+    # Convert chunk-relative native segments into safe recording timestamps.
+    chunk_segments = []
+    for segment_index, native_segment in enumerate(decoded_segments):
+        diag.update(stage="timestamp_validation", reason="malformed_segment", segment_index=segment_index)
+        text = native_segment.text
+        if not text or not text.strip():
+            continue
+
+        # Parse timestamps without exposing malformed dependency values.
+        try:
+            diag["reason"] = "malformed_timestamp"
+            local_start = float(native_segment.start)
+            local_end = float(native_segment.end)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Native Whisper segment has invalid timestamps.") from error
+
+        # Distinguish non-finite values from reversed spans without logging values.
+        diag["reason"] = "nonfinite_timestamp"
+        if not math.isfinite(local_start) or not math.isfinite(local_end):
+            raise ValueError("Native Whisper segment has non-finite timestamps.")
+        diag["reason"] = "reversed_timestamp"
+        if local_end < local_start:
+            raise ValueError("Native Whisper segment has a non-finite or reversed span.")
+
+        # Clamp local timestamps to this outer chunk and prior output.
+        diag.update(stage="timestamp_clamping", reason="collapsed_timestamp")
+        absolute_start = min(max(chunk_start + local_start, chunk_start), chunk_end)
+        absolute_end = min(max(chunk_start + local_end, chunk_start), chunk_end)
+        absolute_start = max(absolute_start, previous_end)
+        if absolute_end <= absolute_start:
+            raise ValueError(
+                "Native Whisper speech segment collapses after timestamp clamping."
+            )
+        chunk_segments.append({"start": absolute_start, "end": absolute_end, "text": text})
+        previous_end = absolute_end
+    return chunk_segments
 
 
 def transcribe(

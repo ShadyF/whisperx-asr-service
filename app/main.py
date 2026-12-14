@@ -418,25 +418,42 @@ async def submit_job(
         "return_speaker_embeddings": bool(return_speaker_embeddings),
     }
     manager = get_jobs()
+
+    # Count every submit by its HTTP status, as serve mode does
+    # (serve_app.py submit_job), so /jobs traffic shows in the metrics.
+    request_started = time.time()
+    metric_status = "error"
     try:
-        job, deduplicated = await manager.submit(
-            audio_file, params, MAX_FILE_SIZE_MB, idempotency_key,
-        )
-    except UploadTooLarge as e:
-        return too_large_response(e)
-    except AudioTooLong as e:
-        prom_metrics.ADMISSION_REJECTIONS.labels(reason="too_long").inc()
-        return too_large_response(e, code="audio_too_long")
-    except jobs_mod.TooManyJobs as e:
-        prom_metrics.ADMISSION_REJECTIONS.labels(reason="too_many_jobs").inc()
-        return too_many_response(e, get_controller().retry_after())
-    except AudioDecodeError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    body = manager.snapshot(job, deduplicated=deduplicated)
-    body["poll_after_seconds"] = poll_after(job)
-    code = 200 if deduplicated else 202
-    return JSONResponse(status_code=code, content=body,
-                        headers={"Location": body["status_url"]})
+        try:
+            job, deduplicated = await manager.submit(
+                audio_file, params, MAX_FILE_SIZE_MB, idempotency_key,
+            )
+        except UploadTooLarge as e:
+            metric_status = "http_413"
+            return too_large_response(e)
+        except AudioTooLong as e:
+            metric_status = "http_413"
+            prom_metrics.ADMISSION_REJECTIONS.labels(reason="too_long").inc()
+            return too_large_response(e, code="audio_too_long")
+        except jobs_mod.TooManyJobs as e:
+            metric_status = "http_503"
+            prom_metrics.ADMISSION_REJECTIONS.labels(reason="too_many_jobs").inc()
+            return too_many_response(e, get_controller().retry_after())
+        except AudioDecodeError as e:
+            metric_status = "http_400"
+            raise HTTPException(status_code=400, detail=str(e))
+        body = manager.snapshot(job, deduplicated=deduplicated)
+        body["poll_after_seconds"] = poll_after(job)
+        code = 200 if deduplicated else 202
+        metric_status = f"http_{code}"
+        return JSONResponse(status_code=code, content=body,
+                            headers={"Location": body["status_url"]})
+    except HTTPException as e:
+        metric_status = f"http_{e.status_code}"
+        raise
+    finally:
+        prom_metrics.REQUEST_DURATION.labels(endpoint="/jobs").observe(time.time() - request_started)
+        prom_metrics.REQUESTS_TOTAL.labels(endpoint="/jobs", status=metric_status).inc()
 
 
 @app.get("/jobs")

@@ -98,6 +98,7 @@ class TestPipelineNativeDecode(unittest.TestCase):
         metrics = types.ModuleType("app.metrics")
         metrics.WHISPERX_DECODE_CHUNKS_TOTAL = Counter()
         metrics.WHISPERX_DECODE_FAILURES_TOTAL = Counter()
+        metrics.WHISPERX_DECODE_RETRIES_TOTAL = Counter()
 
         # Register all stubs before importing the pipeline under test.
         sys.modules.update(
@@ -628,11 +629,11 @@ class TestPipelineNativeDecode(unittest.TestCase):
         wrapper = self._wrapper(
             pipeline,
             [{"start": 0, "end": 1, "segments": []}],
-            [(iter([Segment("bad transcript", .5, "hidden text")]), object())],
+            [(iter([Segment("bad transcript", .5, "hidden text")]), object()) for _ in range(2)],
         )
         sys.modules["whisperx"].load_model = Mock(return_value=wrapper)
 
-        with self.assertLogs("app.pipeline", "ERROR") as logs, self.assertRaises(
+        with self.assertLogs("app.pipeline", "WARNING") as logs, self.assertRaises(
             pipeline.NativeDecodeError
         ) as raised:
             pipeline.transcribe([0] * 10)
@@ -643,6 +644,55 @@ class TestPipelineNativeDecode(unittest.TestCase):
         metrics = sys.modules["app.metrics"]
         self.assertEqual(metrics.WHISPERX_DECODE_CHUNKS_TOTAL.count, 1)
         self.assertEqual(metrics.WHISPERX_DECODE_FAILURES_TOTAL.count, 1)
+        self.assertEqual(metrics.WHISPERX_DECODE_RETRIES_TOTAL.count, 1)
+
+    def test_bad_timestamps_are_decoded_again_at_zero_temperature(self):
+        # The sampled first attempt collapses; the deterministic retry is clean.
+        pipeline = self._pipeline(WHISPER_DECODE_MODE="native")
+        wrapper = self._wrapper(
+            pipeline,
+            [{"start": 0, "end": 1}, {"start": 1, "end": 2}],
+            [
+                (iter([Segment(0, .4, " first")]), None),
+                (iter([Segment(.2, .5, " sampled"), Segment(.1, .2, " secret bad")]), None),
+                (iter([Segment(.2, .5, " retried")]), None),
+            ],
+        )
+        sys.modules["whisperx"].load_model = Mock(return_value=wrapper)
+
+        with self.assertLogs("app.pipeline", "WARNING") as logs:
+            result = pipeline.transcribe([0] * 20)
+
+        # Only the retry's text is kept, and the warning names the failure.
+        self.assertEqual([s["text"] for s in result["segments"]], [" first", " retried"])
+        self.assertEqual(result["segments"][1]["start"], 1.2)
+        self.assertIn("stage=timestamp_clamping chunk_index=1 segment_index=1 reason=collapsed_timestamp", "".join(logs.output))
+        self.assertNotIn("secret", "".join(logs.output))
+
+        # The retry uses temperature 0 only and keeps every other option.
+        calls = wrapper.model.transcribe.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2].kwargs["temperature"], [0.0])
+        self.assertEqual(
+            {k: v for k, v in calls[1].kwargs.items() if k != "temperature"},
+            {k: v for k, v in calls[2].kwargs.items() if k != "temperature"},
+        )
+        metrics = sys.modules["app.metrics"]
+        self.assertEqual(metrics.WHISPERX_DECODE_RETRIES_TOTAL.count, 1)
+        self.assertEqual(metrics.WHISPERX_DECODE_FAILURES_TOTAL.count, 0)
+
+    def test_zero_temperature_decode_is_not_retried(self):
+        # A decode that is already deterministic would fail the same way again.
+        pipeline = self._pipeline(WHISPER_DECODE_MODE="native", WHISPER_NATIVE_TEMPERATURES="0.0")
+        wrapper = self._wrapper(pipeline, [{"start": 0, "end": 1}], [(iter([Segment(2, 3, " x")]), None)])
+        sys.modules["whisperx"].load_model = Mock(return_value=wrapper)
+
+        with self.assertLogs("app.pipeline", "ERROR"), self.assertRaises(pipeline.NativeDecodeError) as raised:
+            pipeline.transcribe([0] * 10)
+
+        self.assertIn("reason=collapsed_timestamp", str(raised.exception))
+        self.assertEqual(wrapper.model.transcribe.call_count, 1)
+        self.assertEqual(sys.modules["app.metrics"].WHISPERX_DECODE_RETRIES_TOTAL.count, 0)
 
     def test_decoder_controls_validate_at_startup(self):
         # Reject invalid values even when batched decoding is selected.
@@ -754,12 +804,14 @@ class TestPipelineNativeDecode(unittest.TestCase):
             ({"start": "secret chunk", "end": 1}, [], "chunk_validation", "invalid_chunk", -1),
             ({"start": 0, "end": 1}, [ValueError("secret immediate failure")], "decoder_creation", "decoder_error", -1),
             ({"start": 0, "end": 1}, [(late_failure(), None)], "lazy_iteration", "iteration_error", 1),
-            ({"start": 0, "end": 1}, [(iter([Segment("secret timestamp", .5, "secret text")]), None)], "timestamp_validation", "malformed_timestamp", 0),
-            ({"start": 0, "end": 1}, [(iter([Segment(0, float("nan"), "secret text")]), None)], "timestamp_validation", "nonfinite_timestamp", 0),
-            ({"start": 0, "end": 1}, [(iter([Segment(0, float("inf"), "secret text")]), None)], "timestamp_validation", "nonfinite_timestamp", 0),
-            ({"start": 0, "end": 1}, [(iter([Segment(.5, .2, "secret text")]), None)], "timestamp_validation", "reversed_timestamp", 0),
-            ({"start": 0, "end": 1}, [(iter([Segment(2, 3, "secret text")]), None)], "timestamp_clamping", "collapsed_timestamp", 0),
-            ({"start": 0, "end": 1}, [(iter([Segment(0, .5, "secret valid"), Segment(.1, .2, "secret invalid")]), None)], "timestamp_clamping", "collapsed_timestamp", 1),
+            # Timestamp failures are decoded once more at temperature 0, so
+            # each of them gets a second bad output for the retry.
+            ({"start": 0, "end": 1}, [(iter([Segment("secret timestamp", .5, "secret text")]), None) for _ in range(2)], "timestamp_validation", "malformed_timestamp", 0),
+            ({"start": 0, "end": 1}, [(iter([Segment(0, float("nan"), "secret text")]), None) for _ in range(2)], "timestamp_validation", "nonfinite_timestamp", 0),
+            ({"start": 0, "end": 1}, [(iter([Segment(0, float("inf"), "secret text")]), None) for _ in range(2)], "timestamp_validation", "nonfinite_timestamp", 0),
+            ({"start": 0, "end": 1}, [(iter([Segment(.5, .2, "secret text")]), None) for _ in range(2)], "timestamp_validation", "reversed_timestamp", 0),
+            ({"start": 0, "end": 1}, [(iter([Segment(2, 3, "secret text")]), None) for _ in range(2)], "timestamp_clamping", "collapsed_timestamp", 0),
+            ({"start": 0, "end": 1}, [(iter([Segment(0, .5, "secret valid"), Segment(.1, .2, "secret invalid")]), None) for _ in range(2)], "timestamp_clamping", "collapsed_timestamp", 1),
         )
         for chunk, outputs, stage, reason, index in cases:
             with self.subTest(stage=stage, reason=reason, index=index):

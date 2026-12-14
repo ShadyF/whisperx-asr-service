@@ -134,4 +134,8 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 
 ENV SERVE_MODE=simple
 
+# Cap glibc malloc arenas: many worker threads otherwise each keep their
+# own heap, and freed memory stays in the process between jobs.
+ENV MALLOC_ARENA_MAX=2
+
 CMD ["/workspace/entrypoint.sh"]
