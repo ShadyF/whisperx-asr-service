@@ -1,6 +1,6 @@
 # WhisperX ASR API Service
 
-[![Version](https://img.shields.io/badge/version-0.4.9-blue.svg)](https://github.com/ShadyF/whisperx-asr-service/releases/tag/v0.4.9)
+[![Version](https://img.shields.io/badge/version-0.4.10-blue.svg)](https://github.com/ShadyF/whisperx-asr-service/releases/tag/v0.4.10)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Docker Build](https://github.com/murtaza-nasir/whisperx-asr-service/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/murtaza-nasir/whisperx-asr-service/actions/workflows/docker-publish.yml)
 [![GHCR](https://img.shields.io/badge/GHCR-shadyf%2Fwhisperx--asr--service-blue?logo=github)](https://github.com/shadyf/whisperx-asr-service/pkgs/container/whisperx-asr-service)
@@ -1762,7 +1762,7 @@ For issues and questions:
 
 ## Changelog
 
-### Unreleased
+### v0.4.10 (2026-12-14)
 
 - Decode a native chunk once more at temperature `0` when its sampled decode returns collapsed or reversed timestamps, instead of failing the whole file. Add `whisperx_decode_retries_total`.
 - Return freed host memory after every pipeline call and model eviction (`gc.collect` and `malloc_trim`), and set `MALLOC_ARENA_MAX=2` in the images. Long jobs that follow other jobs no longer start on the previous job's peak RAM.
