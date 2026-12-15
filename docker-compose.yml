@@ -39,6 +39,7 @@ services:
       - DEVICE=${DEVICE:-cuda}
       - COMPUTE_TYPE=${COMPUTE_TYPE:-float16}
       - ALIGN_DEVICE=${ALIGN_DEVICE:-}
+      - ALIGN_UNLOAD_AFTER_USE=${ALIGN_UNLOAD_AFTER_USE:-false}
       - BATCH_SIZE=${BATCH_SIZE:-16}
       # Decoder path: batched preserves compatibility; native serializes VAD chunks.
       - WHISPER_DECODE_MODE=${WHISPER_DECODE_MODE:-batched}

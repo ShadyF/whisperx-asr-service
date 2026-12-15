@@ -1,6 +1,6 @@
 # WhisperX ASR API Service
 
-[![Version](https://img.shields.io/badge/version-0.4.10-blue.svg)](https://github.com/ShadyF/whisperx-asr-service/releases/tag/v0.4.10)
+[![Version](https://img.shields.io/badge/version-0.4.11-blue.svg)](https://github.com/ShadyF/whisperx-asr-service/releases/tag/v0.4.11)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Docker Build](https://github.com/murtaza-nasir/whisperx-asr-service/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/murtaza-nasir/whisperx-asr-service/actions/workflows/docker-publish.yml)
 [![GHCR](https://img.shields.io/badge/GHCR-shadyf%2Fwhisperx--asr--service-blue?logo=github)](https://github.com/shadyf/whisperx-asr-service/pkgs/container/whisperx-asr-service)
@@ -773,6 +773,11 @@ COMPUTE_TYPE=float16
 # alignment model off the GPU to reduce VRAM on small cards, at the cost
 # of slower word timestamps.
 # ALIGN_DEVICE=cpu
+
+# Unload the alignment model after each alignment step instead of caching it.
+# With ALIGN_DEVICE=cuda the cached model otherwise holds its VRAM (about
+# 1.2 GB for Arabic) through diarization. Each job then reloads it in seconds.
+# ALIGN_UNLOAD_AFTER_USE=true
 
 # Batch size (higher = faster but more memory). Default is device-aware:
 # 16 on cuda, 2 on cpu. Long audio on CPU benefits from BATCH_SIZE=1.
@@ -1761,6 +1766,10 @@ For issues and questions:
 - **Docker WhisperX:** [jim60105/docker-whisperX](https://github.com/jim60105/docker-whisperX)
 
 ## Changelog
+
+### v0.4.11 (2026-12-15)
+
+- Add opt-in `ALIGN_UNLOAD_AFTER_USE`. When `true`, the alignment model leaves memory right after each alignment step, so with `ALIGN_DEVICE=cuda` it no longer holds VRAM during diarization. Each job reloads it from the local cache. The default `false` keeps the cached behavior.
 
 ### v0.4.10 (2026-12-14)
 

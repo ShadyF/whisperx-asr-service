@@ -10,8 +10,8 @@ Two variants are published per release. They share identical application code an
 
 | Tag | PyTorch | CUDA wheels | Supported GPUs |
 |-----|---------|-------------|----------------|
-| `:latest`, `:0.4.10` | 2.7.1 | cu126 | Pascal (10xx) through Hopper |
-| `:blackwell`, `:0.4.10-blackwell` | 2.8.0 | cu128 | Blackwell (RTX 50xx) |
+| `:latest`, `:0.4.11` | 2.7.1 | cu126 | Pascal (10xx) through Hopper |
+| `:blackwell`, `:0.4.11-blackwell` | 2.8.0 | cu128 | Blackwell (RTX 50xx) |
 
 If your GPU is an RTX 50xx, pull `:blackwell`. Every other NVIDIA card from 10xx onward should pull `:latest`.
 

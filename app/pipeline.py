@@ -67,6 +67,13 @@ BATCH_SIZE = _env_int("BATCH_SIZE", 16 if DEVICE == "cuda" else 2)
 # ALIGN_DEVICE=cpu to keep alignment off the GPU and reduce VRAM at the cost
 # of slower word timestamps (issue #32).
 ALIGN_DEVICE = os.getenv("ALIGN_DEVICE", "").strip().lower() or DEVICE
+# Drop the alignment model right after each alignment step instead of keeping
+# it cached. With ALIGN_DEVICE=cuda it otherwise holds its VRAM (about 1.2 GB
+# for the Arabic XLSR model) through diarization, which raises the job's peak.
+# Each job then loads it again (seconds, from the local cache).
+ALIGN_UNLOAD_AFTER_USE = os.getenv("ALIGN_UNLOAD_AFTER_USE", "false").strip().lower() in (
+    "1", "true", "yes", "on"
+)
 HF_TOKEN = os.getenv("HF_TOKEN", None)
 CACHE_DIR = os.getenv("CACHE_DIR", "/.cache")
 
@@ -1270,6 +1277,16 @@ def align(audio: np.ndarray, result: dict) -> dict:
         with _model_load_lock:
             _align_models_last_used[detected_language] = time.time()
         logger.info("Timestamp alignment complete")
+
+        # Release the alignment model before diarization when configured,
+        # so its VRAM does not stack under the diarization peak. A request
+        # still running alignment keeps its own reference until it returns.
+        if ALIGN_UNLOAD_AFTER_USE:
+            model_a = metadata = None
+            with _model_load_lock:
+                _align_models.pop(detected_language, None)
+                _align_models_last_used.pop(detected_language, None)
+            logger.info(f"Alignment model for {detected_language} unloaded after use")
         clear_gpu_memory()
     except Exception as e:
         logger.warning(f"Timestamp alignment failed: {e}, continuing without word-level timestamps")

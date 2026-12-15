@@ -844,6 +844,30 @@ class TestPipelineNativeDecode(unittest.TestCase):
 
         self.assertEqual(pipeline._whisper_models_last_used["small"], 123.0)
 
+    def test_alignment_model_stays_cached_by_default(self):
+        pipeline = self._pipeline()
+        whisperx = sys.modules["whisperx"]
+        whisperx.load_align_model = Mock(return_value=("model", "meta"))
+        whisperx.align = Mock(return_value={"segments": [], "language": "ar"})
+
+        pipeline.align([0] * 10, {"segments": [], "language": "ar"})
+
+        self.assertIn("ar", pipeline._align_models)
+
+    def test_alignment_model_is_unloaded_after_use_when_configured(self):
+        pipeline = self._pipeline(ALIGN_UNLOAD_AFTER_USE="true")
+        whisperx = sys.modules["whisperx"]
+        whisperx.load_align_model = Mock(return_value=("model", "meta"))
+        whisperx.align = Mock(return_value={"segments": [], "language": "ar"})
+
+        # Two jobs: the model leaves the cache after each and loads again.
+        for _ in range(2):
+            result = pipeline.align([0] * 10, {"segments": [], "language": "ar"})
+            self.assertEqual(result, {"segments": [], "language": "ar"})
+            self.assertNotIn("ar", pipeline._align_models)
+            self.assertNotIn("ar", pipeline._align_models_last_used)
+        self.assertEqual(whisperx.load_align_model.call_count, 2)
+
     def test_native_result_flows_unchanged_through_alignment_and_diarization(self):
         # Arrange empty and blank native outputs without loading real models.
         pipeline = self._pipeline(WHISPER_DECODE_MODE="native")
