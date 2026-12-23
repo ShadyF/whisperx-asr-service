@@ -1,6 +1,6 @@
 # WhisperX ASR API Service
 
-[![Version](https://img.shields.io/badge/version-0.4.11-blue.svg)](https://github.com/ShadyF/whisperx-asr-service/releases/tag/v0.4.11)
+[![Version](https://img.shields.io/badge/version-0.4.12-blue.svg)](https://github.com/ShadyF/whisperx-asr-service/releases/tag/v0.4.12)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Docker Build](https://github.com/murtaza-nasir/whisperx-asr-service/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/murtaza-nasir/whisperx-asr-service/actions/workflows/docker-publish.yml)
 [![GHCR](https://img.shields.io/badge/GHCR-shadyf%2Fwhisperx--asr--service-blue?logo=github)](https://github.com/shadyf/whisperx-asr-service/pkgs/container/whisperx-asr-service)
@@ -396,13 +396,13 @@ Status is one of:
 | Status | Meaning |
 |---|---|
 | `queued` | Accepted, waiting for room in the pipeline. |
-| `running` | In a stage. |
+| `running` | Admitted to the pipeline: in a stage, or waiting for a stage that is working on another file. |
 | `done` | The result is ready. |
 | `error` | The run failed; `error` says why. |
 | `cancelled` | Cancelled through `DELETE`. |
 | `interrupted` | The service restarted while the job was in flight. Submit it again. |
 
-`progress.stage` is the stage now running (`whisper`, `align`, `diarize`, or `pipeline` with the replicate strategy) and is exact. `progress.fraction` is an estimate from the stage weights and the measured throughput, which is why `fraction_estimated` is reported beside it. It reads `1.0` with `fraction_estimated` false once the job is done.
+`progress.stage` is the stage the job was last sent to (`whisper`, `align`, `diarize`, or `pipeline` with the replicate strategy). A stage replica works on one file at a time, so while it is busy with another file, the job waits there and still reports that stage; with several jobs at once, more than one of them can report the same stage. For a job that is alone in the pipeline, it is the stage now working on it. `progress.fraction` is an estimate from the stage weights and the measured throughput, which is why `fraction_estimated` is reported beside it. It reads `1.0` with `fraction_estimated` false once the job is done.
 
 `poll_after_seconds` is a suggested wait, and the same number is sent as `Retry-After` while a job is unfinished.
 
@@ -461,6 +461,8 @@ A queued job is dropped, and for a running job the stage call is cancelled, whic
 Admission control still governs the pipeline: a job waits for `MAX_INFLIGHT_AUDIO_SECONDS` without a deadline, because `MAX_ASYNC_JOBS` bounds the backlog instead. Synchronous requests keep the queue bounds and `QUEUE_WAIT_TIMEOUT_SECONDS`.
 
 `MAX_ASYNC_JOBS` also sets the disk the backlog can hold. Decoding happens at submit, so a queued job keeps its decoded audio, about 115 MB per hour of it, until the job ends. At the default of 16 jobs of 8 hours each, that is about 15 GB under `JOB_DIR`. A finished job keeps only its transcript and its state, which are small, until `JOB_RESULT_TTL_SECONDS` passes. `HEALTH_MIN_DISK_FREE_MB` makes `/health` report 503 before the directory fills.
+
+Jobs are kept across a restart of the container. A finished job stays fetchable until its TTL, and a job that was queued or running is reported as `interrupted`, with its decoded audio deleted. With the default `JOB_DIR` inside the container, jobs do not survive a recreate, such as `docker compose up` after pulling a new image. To keep them across a recreate, point `JOB_DIR` at a volume. With `ASYNC_JOBS_ENABLED=false`, job directories are removed at start.
 
 **Detecting the surface**
 
@@ -1029,7 +1031,7 @@ SERVE_MODE=simple
 
 Runs uvicorn directly. Requests are serialized through an async GPU semaphore so the event loop stays responsive while GPU work runs in a thread pool. This is backward-compatible with previous versions.
 
-You can tune `GPU_CONCURRENCY=1` (default) to control how many pipeline runs execute concurrently. Leave at 1 for single-GPU setups.
+You can tune `GPU_CONCURRENCY=1` (default) to control how many pipeline runs execute concurrently. Leave at 1 for single-GPU setups. To limit how many requests may wait, use the admission settings described in "Admission Control"; `MAX_QUEUE_SIZE` is reported in `/queue-metrics` and does not limit the queue.
 
 #### Ray Serve Mode
 
@@ -1037,7 +1039,7 @@ You can tune `GPU_CONCURRENCY=1` (default) to control how many pipeline runs exe
 SERVE_MODE=ray
 ```
 
-Runs on Ray Serve with cross-request batching (`@serve.batch`). Two pipeline strategies are available, controlled by `PIPELINE_STRATEGY`:
+Runs on Ray Serve. Two pipeline strategies are available, controlled by `PIPELINE_STRATEGY`:
 
 ##### Replicate Strategy (default, recommended)
 
@@ -1062,7 +1064,7 @@ HTTP --> Proxy -->  +-- GPU 1: [Whisper + Align + Diarize] --+--> Response
 PIPELINE_STRATEGY=split
 ```
 
-Each pipeline stage runs as a separate deployment with fractional GPU allocation and cross-request batching (`@serve.batch`). Stage-level pipelining means request B can start transcription while request A is still in diarization.
+Each pipeline stage runs as a separate deployment with fractional GPU allocation. Stage-level pipelining means request B can start transcription while request A is still in diarization.
 
 ```
 HTTP --> Proxy --> ASR Ingress
@@ -1082,9 +1084,42 @@ Both strategies achieve similar throughput (~6.3-6.5x speedup on 4x RTX 3090 wit
 | **Configuration** | Simple (just set `NUM_GPU_REPLICAS`) | Complex (GPU fractions, per-stage replicas, bin-packing tuning) |
 | **Cross-GPU transfer** | None (audio stays on one GPU) | Yes (results move between stages) |
 | **Tail latency** | Higher variance | Lower and more consistent |
-| **Scaling** | Add a GPU, add a replica | Scale bottleneck stages independently (e.g. more Whisper replicas) |
+| **Scaling** | Add a GPU, add a replica | Scale the slowest stage independently, with its extra replicas on other GPUs |
+| **Files at once** | One per replica | One per stage replica, pipelined across the three stages |
 | **VRAM per GPU** | Must fit all 3 models | Each stage uses a fraction |
 | **Best for** | Most setups, multi-GPU throughput | Advanced tuning, heterogeneous stage scaling |
+
+##### How Many Files Are Transcribed at Once
+
+In Ray Serve mode, three limits apply in turn, and the narrowest of them sets the concurrency.
+
+1. **Ingress:** up to 100 requests are accepted at once. Each one is read, decoded and then held until a stage is free, so this limit applies to requests in progress, not to work on the GPU.
+2. **Admission control:** when it is configured, the audio duration in flight is limited by `MAX_INFLIGHT_AUDIO_SECONDS`. The limit is in seconds of audio, not in requests, so the number of files admitted depends on their length. It is off by default. See "Admission Control".
+3. **Stages:** the work itself is done here. Each stage replica has a single worker thread, so its calls are run one at a time.
+
+In the split strategy, the real concurrency is therefore the depth of the pipeline: one file can be in diarization while a second is in alignment and a third is in transcription. Up to three files are in progress on the GPU at once, and no two of them are transcribed at the same time.
+
+**To transcribe more than one file at a time, add replicas of that stage.** Neither a larger batch size nor a higher `STAGE_MAX_ONGOING_REQUESTS` has that effect. The batch size is capped and does not control parallelism, and `STAGE_MAX_ONGOING_REQUESTS` only sets how many requests may wait at a replica whose calls are still run one at a time. Each extra replica loads its own copy of the stage's model, so the number of replicas is limited by VRAM.
+
+Replicas on the same GPU share its compute. Two whisper replicas on one GPU transcribe two files at once, each at about half the speed, and the total time is not reduced. Throughput is raised by an extra replica on another GPU, and only for the stage that takes longest, which is not always transcription. The time of each call is logged in the replica logs as `CALL <method> OK <ms>`.
+
+```bash
+# Two files transcribed at once, on two GPUs. A fraction above 0.5 keeps
+# the two whisper replicas on different GPUs.
+PIPELINE_STRATEGY=split
+WHISPER_NUM_REPLICAS=2
+WHISPER_GPU_FRACTION=0.6
+ALIGN_NUM_REPLICAS=1
+ALIGN_GPU_FRACTION=0.3
+DIARIZE_NUM_REPLICAS=1
+DIARIZE_GPU_FRACTION=0.2
+```
+
+In the replicate strategy, a whole pipeline is run in each replica, so the number of files in progress is the number of replicas, which is normally the number of GPUs.
+
+In simple mode, the number of pipeline runs at once is set by `GPU_CONCURRENCY` (default 1).
+
+In every mode, waiting requests are limited only by admission control: with `MAX_INFLIGHT_AUDIO_SECONDS` set, the queue is bounded by `MAX_QUEUED_REQUESTS` and `MAX_QUEUED_AUDIO_SECONDS` and the wait by `QUEUE_WAIT_TIMEOUT_SECONDS`. Without it, nothing is queued at admission and those three settings have no effect. `MAX_QUEUE_SIZE` is reported in `/queue-metrics` and does not limit the queue.
 
 ##### Ray Serve Configuration
 
@@ -1097,13 +1132,21 @@ PIPELINE_STRATEGY=replicate
 # Number of pipeline replicas (set to number of GPUs)
 NUM_GPU_REPLICAS=1
 
-# Cross-request batch sizes per stage (tune for GPU VRAM)
+# Largest group of requests taken off a stage's queue at once.  Each value is
+# capped by STAGE_MAX_ONGOING_REQUESTS, and the group is run one request at a
+# time, so these set neither parallelism nor VRAM use.  For VRAM, set
+# BATCH_SIZE, which is whisper's own batch size within one file.
 WHISPER_BATCH_SIZE=4
 ALIGN_BATCH_SIZE=8
 DIARIZE_BATCH_SIZE=2
 
-# Seconds to wait collecting a batch before processing what's available
-BATCH_WAIT_TIMEOUT=0.1
+# Seconds a request is held at a stage in case a second one arrives.  With 0,
+# the request is run at once.  With a nonzero value, every request is delayed
+# by that value at every stage it passes through, and the requests are still
+# run one at a time.
+BATCH_WAIT_TIMEOUT=0
+# Diarization override; falls back to BATCH_WAIT_TIMEOUT when unset.
+# DIARIZE_BATCH_WAIT_TIMEOUT=0
 
 # Split strategy only: fractional GPU allocation per stage
 WHISPER_GPU_FRACTION=0.5
@@ -1134,9 +1177,12 @@ DIARIZE_GPU_FRACTION=1.0
 # 4 GPUs, hybrid: 2 Whisper + 1 Align + 1 Diarize
 SERVE_MODE=ray
 PIPELINE_STRATEGY=split
-WHISPER_NUM_REPLICAS=2  WHISPER_GPU_FRACTION=1.0
-ALIGN_NUM_REPLICAS=1    ALIGN_GPU_FRACTION=1.0
-DIARIZE_NUM_REPLICAS=1  DIARIZE_GPU_FRACTION=1.0
+WHISPER_NUM_REPLICAS=2
+WHISPER_GPU_FRACTION=1.0
+ALIGN_NUM_REPLICAS=1
+ALIGN_GPU_FRACTION=1.0
+DIARIZE_NUM_REPLICAS=1
+DIARIZE_GPU_FRACTION=1.0
 ```
 
 When running in Ray mode, the Ray Dashboard is available at `http://localhost:8265` on the Docker host for monitoring deployments, replicas, and request metrics.
@@ -1180,7 +1226,7 @@ docker compose -f docker-compose.dev.yml -f docker-compose.dev.local.yml up -d
 
 ### Long Files, Overload and Self-Healing
 
-Each request gets a working directory under `JOB_DIR`. The upload is copied there in 1 MB chunks, and `MAX_FILE_SIZE_MB` is checked during the copy (and from the `Content-Length` header, before the body is read). The file is then decoded once, in a background ffmpeg process, to 16 kHz mono 16-bit PCM. Each pipeline stage reads that file; the samples are identical to `whisperx.load_audio()` on the original upload. In Ray Serve mode, the audio therefore never enters the Ray object store, and the size of `/dev/shm` no longer limits how much audio can be in progress. The directory is removed when the request ends, also after errors and client disconnects. Directories and temp uploads left over from a crash are removed at container start.
+Each request gets a working directory under `JOB_DIR`. The upload is copied there in 1 MB chunks, and `MAX_FILE_SIZE_MB` is checked during the copy (and from the `Content-Length` header, before the body is read). The file is then decoded once, in a background ffmpeg process, to 16 kHz mono 16-bit PCM. Each pipeline stage reads that file; the samples are identical to `whisperx.load_audio()` on the original upload. In Ray Serve mode, the audio therefore never enters the Ray object store, and the size of `/dev/shm` no longer limits how much audio can be in progress. The directory is removed when the request ends, also after errors and client disconnects. Directories and temp uploads left over from a crash are removed at container start, except the directories of asynchronous jobs, which are kept until their TTL (see "Asynchronous Jobs").
 
 #### Admission Control
 
@@ -1190,9 +1236,9 @@ The audio in progress can be limited by duration. All limits are off by default,
 |---|---|---|
 | `MAX_AUDIO_SECONDS` | `0` (off) | Longest file accepted. A longer file gets **413** with `"audio too long"` (OpenAI endpoints: code `audio_too_long`). |
 | `MAX_INFLIGHT_AUDIO_SECONDS` | `0` (off) | Total audio seconds in the pipeline at once. Further requests are held in a first-in, first-out queue. A single file longer than this limit is still admitted when nothing else is in progress. |
-| `MAX_QUEUED_REQUESTS` | `0` (no limit) | Requests allowed to wait. |
-| `MAX_QUEUED_AUDIO_SECONDS` | `0` (no limit) | Audio seconds allowed to wait. |
-| `QUEUE_WAIT_TIMEOUT_SECONDS` | `0` (no limit) | Longest wait for admission. |
+| `MAX_QUEUED_REQUESTS` | `0` (no limit) | Requests allowed to wait. Applies only with `MAX_INFLIGHT_AUDIO_SECONDS` set. |
+| `MAX_QUEUED_AUDIO_SECONDS` | `0` (no limit) | Audio seconds allowed to wait. Applies only with `MAX_INFLIGHT_AUDIO_SECONDS` set. |
+| `QUEUE_WAIT_TIMEOUT_SECONDS` | `0` (no limit) | Longest wait for admission. Applies only with `MAX_INFLIGHT_AUDIO_SECONDS` set. |
 
 When the queue is full or the wait times out, the response is **503** with a `Retry-After` header (an estimate from the measured throughput, 30 to 3600 seconds) and a JSON body:
 
@@ -1236,6 +1282,7 @@ The Docker healthcheck fails on any status other than 200. An `unhealthy` contai
 | `WATCHDOG_INTERVAL_SECONDS` | `30` | Time between checks. |
 | `WATCHDOG_FAILURES` | `6` | Consecutive failed checks before exit (about 3 minutes). |
 | `WATCHDOG_TIMEOUT_SECONDS` | `10` | Timeout of one check. |
+| `WATCHDOG_STOP_TIMEOUT_SECONDS` | `30` | How long the service is given to stop before it is killed. |
 | `WATCHDOG_SHM_MAX_USED_PCT` | `98` | `/dev/shm` use that counts as full. |
 | `WATCHDOG_SHM_FAILURES` | `4` | Consecutive checks with full `/dev/shm` before exit. |
 | `DIARIZE_ON_ERROR` | `flag` | `flag`: after a failed diarization, the transcript is still returned, without speakers, with `"diarization": {"status": "failed", "error": ...}` in the JSON and an `X-Diarization-Status: failed` header. `fail`: the request ends with a 500 error. |
@@ -1251,12 +1298,16 @@ In Ray Serve mode, only the Ray object store is in `/dev/shm`. Ray's session fil
 | `RAY_OBJECT_STORE_MEMORY` | `4000000000` | Object store size in bytes; keep it well below `shm_size`. |
 | `RAY_TMPDIR` | `/ray-tmp` | Ray session files and logs. Without the tmpfs mount, the directory is on the container's disk. |
 | `RAY_SPILL_DIR` | `/.cache/ray-spill` | Object spilling target. |
-| `RAY_ROTATION_MAX_BYTES` | `52428800` | Size of one Ray log file before rotation. |
+| `RAY_ROTATION_MAX_BYTES` | `10485760` | Size of one Ray log file before rotation. |
 | `RAY_ROTATION_BACKUP_COUNT` | `1` | Rotated copies kept per log file. |
-| `STAGE_MAX_ONGOING_REQUESTS` | `2` | Requests each split-strategy stage replica accepts at once. |
+| `STAGE_MAX_ONGOING_REQUESTS` | `2` | Requests accepted at once by a split-strategy stage replica. One of them is run and the others are held at the replica, so this is a queue depth and not a parallelism setting. |
 | `PIPELINE_MAX_ONGOING_REQUESTS` | `5` | The same for replicate-strategy replicas. |
+| `BATCH_WAIT_TIMEOUT` | `0` | Seconds a request is held at a stage in case a second one arrives. See the note below. |
+| `DIARIZE_BATCH_WAIT_TIMEOUT` | `BATCH_WAIT_TIMEOUT` | The same for diarization only. |
 
-In each stage replica, one item at a time is processed in a worker thread. Replica health checks and pings are therefore answered during long calls, and a long alignment or diarization is not cut short by a replica restart.
+In each stage replica, one item at a time is processed in a single worker thread. Replica health checks and pings are therefore answered during long calls, and a long alignment or diarization is not cut short by a replica restart. Concurrency across requests comes from running more replicas of a stage; see "How Many Files Are Transcribed at Once".
+
+A group of requests taken off a stage's queue is also run one request at a time. Collecting a second request does not make the two run together, so with `BATCH_WAIT_TIMEOUT` above 0, that value is added to the latency of a request at every stage it passes through, with no gain in throughput. It defaults to 0 for that reason, and is kept for the case where stage execution is made parallel.
 
 If you run `docker run` without Compose, add `--shm-size=8g --tmpfs /ray-tmp:size=2g,exec --restart unless-stopped` for Ray Serve mode.
 
@@ -1349,6 +1400,10 @@ EXTERNAL_ASR_MODEL=whisper-1
 # default; or "chat" for audio-input
 # EXTERNAL_ASR_MODE=transcriptions
                                      # chat models (OpenRouter, vLLM)
+# Audio is sent to the provider in pieces of this many seconds
+# EXTERNAL_ASR_CHUNK_SECONDS=300
+# Timeout of one request to the provider, in seconds
+# EXTERNAL_ASR_TIMEOUT_SECONDS=600
 ```
 
 How word timestamps are produced depends on the provider response.
@@ -1766,6 +1821,71 @@ For issues and questions:
 - **Docker WhisperX:** [jim60105/docker-whisperX](https://github.com/jim60105/docker-whisperX)
 
 ## Changelog
+
+### v0.4.12 (2026-12-23)
+
+**Upgrade notes**
+
+- **Speaker labels can change where two people talk at once.** Upstream v0.5.2 assigns each word to one speaker by the exclusive speaker turns of pyannote. In overlapping speech, speaker labels can differ from those of v0.4.11 and earlier. Check downstream tools that compare speaker labels across versions.
+- `BATCH_WAIT_TIMEOUT` now defaults to 0 and `DIARIZE_BATCH_WAIT_TIMEOUT` follows it (upstream v0.5.1). Set `BATCH_WAIT_TIMEOUT=0.1` and `DIARIZE_BATCH_WAIT_TIMEOUT=0.2` to restore the previous waits.
+- The JSON response has a new `alignment` field with the status `ok`, `failed` or `unavailable`.
+
+**Changes**
+
+- Merge upstream v0.5.1 and v0.5.2. The upstream notes below describe the merged fixes, settings and upgrade steps.
+- Whisper decode mode retries out-of-memory errors with smaller batches (upstream). Native decode mode decodes one chunk at a time and keeps its own temperature-`0` retry for bad timestamps, so the two retries never apply to the same call.
+- Alignment reports its status and is retried once after an out-of-memory error (upstream). With `ALIGN_UNLOAD_AFTER_USE=true`, the alignment model now also leaves the cache after a failed attempt, so the retry loads a fresh model instead of the cached one.
+- Host memory release after each pipeline call and model eviction is unchanged.
+- Preserve Egyptian Turbo support, the native decoder, decoder thresholds and `ALIGN_UNLOAD_AFTER_USE`.
+
+### Upstream v0.5.2 (2026-12-22)
+
+**Upgrade notes**
+
+- In Compose files from earlier releases, `RAY_ROTATION_MAX_BYTES` is set to 52428800. The new default is 10485760. No changes to existing Compose files are required.
+- Where two people talk at once, each word is now assigned to one speaker by the exclusive speaker turns of pyannote. Speaker labels in such passages can differ from those of earlier releases.
+
+**Fixes**
+
+- **Restart after about 80 hours in Ray Serve mode on machines with many CPUs:** one idle Ray worker was started for each CPU, and event statistics were written to the log of every worker once a minute. The 2 GB `/ray-tmp` was filled by the logs, the status of `/health` was 503, and the container was restarted. The event statistics are now written once an hour, only the workers that are needed are started, log files are rotated at 10 MB, and the logs are trimmed when `/ray-tmp` is more than 70% full.
+- **Transcripts without speakers after an out-of-memory error:** the error raised by pyannote for a full GPU was not recognized, so the diarization was not retried. It is now retried with smaller batches, and so is the transcription.
+- **Missing word timestamps were not reported:** when the alignment fails, the transcript is returned without word timestamps. The JSON response now has an `alignment` field with the status `ok`, `failed` or `unavailable` (no alignment model for the language). The alignment is retried once after an out-of-memory error.
+- **Detected language reported as `en`:** the detected language was lost in the alignment. When no language was given, English was named in the response for every file.
+- **Language of a failed file used for the next file:** after an error during transcription, the language of that file could be applied to the next one.
+- **Work of a cancelled job:** a cancelled job is now reported as cancelled at once, no further stage is started for it, and its diarization is stopped. The next job is admitted when the GPU is free.
+- The reasons in the `/health` response are written to the log when a health check fails.
+
+**Performance**
+
+- The speaker embeddings of an audio chunk are computed in one pass, where one pass for each of three speakers was used before. The embeddings are the same, so stored voice profiles remain valid.
+- The search for the word times in the alignment is about five times faster, with the same word times.
+- Speakers are assigned to words by bisection. For long recordings, this step previously took up to 20 seconds.
+- The duration of each stage is written to the log.
+
+### Upstream v0.5.1 (2026-12-10)
+
+**Upgrade notes**
+
+- `BATCH_WAIT_TIMEOUT` now defaults to 0 instead of 0.1, and `DIARIZE_BATCH_WAIT_TIMEOUT` to the value of `BATCH_WAIT_TIMEOUT` instead of 0.2. In Ray Serve mode, a request that arrived at a stage on its own was held for that long in case a second one arrived: 0.1 s at transcription, 0.1 s at alignment when word timestamps are requested (the default), and 0.2 s at diarization, so up to 0.4 s per request. A group of requests is run one request at a time, so the wait brought no gain in throughput. To restore the previous behaviour, set `BATCH_WAIT_TIMEOUT=0.1` and `DIARIZE_BATCH_WAIT_TIMEOUT=0.2`.
+- Asynchronous jobs are now kept across a container restart, as the 0.5.0 notes described; see "Fixes". No configuration changes are required.
+
+**Fixes**
+
+- **Requests delayed by about 3 seconds in Ray Serve mode:** ffprobe and ffmpeg were started through the event loop, which uses `fork()` under uvloop. On some requests the fork was held for about 3 seconds by the fork handlers of the gRPC library in Ray, and no other request was handled in that time. The processes are now started without `fork()`.
+- **Asynchronous jobs with `return_speaker_embeddings=true`:** the job failed when its result was stored. The embeddings are now stored as lists, and the job result matches the `/asr` response.
+- **Asynchronous jobs are kept across a restart:** at container start, every directory under `JOB_DIR` was removed, including those of asynchronous jobs, so after a restart a finished job and its transcript answered 404 and a job that was in flight was not reported as `interrupted`. Job directories are now left to the job store, which keeps a finished job until `JOB_RESULT_TTL_SECONDS` passes and reports a job that was in flight as `interrupted`. The decoded audio of an interrupted job is deleted at start. With the default `JOB_DIR` inside the container, jobs are kept across a restart but not across a recreate; see "Asynchronous Jobs".
+- **Settings missing from the Compose files:** the Compose files pass each setting through by name, and `QWEN3_DEFAULT_CONTEXT`, `QWEN3_CHUNK_SECONDS`, `EXTERNAL_ASR_CHUNK_SECONDS`, `EXTERNAL_ASR_TIMEOUT_SECONDS`, `WATCHDOG_STOP_TIMEOUT_SECONDS`, `DIARIZE_BATCH_WAIT_TIMEOUT` and `MAX_QUEUE_SIZE` were not listed, so a value for them in `.env` had no effect. They are now passed through, and a test fails when a setting read by the code or by `entrypoint.sh` is missing from either Compose file.
+- **Multi-GPU examples that failed when copied into `.env`:** the hybrid examples in the README and `.env.example` put two settings on one line. In `.env`, the second assignment became part of the first value, so `WHISPER_NUM_REPLICAS` was not a number and Ray Serve mode did not start. Each setting now has its own line.
+- **`DIARIZE_BATCH_WAIT_TIMEOUT` follows `BATCH_WAIT_TIMEOUT`:** it had its own default of 0.2, so with a lower `BATCH_WAIT_TIMEOUT`, requests were still held at diarization.
+
+**Documentation**
+
+- **What limits concurrency is described:** a new section, "How Many Files Are Transcribed at Once", gives the three limits that apply in turn and states that the calls of a stage replica are run one at a time, so that two files are transcribed at once only with more replicas of the stage, not with a larger batch size or a higher `STAGE_MAX_ONGOING_REQUESTS`. Replicas on the same GPU share its compute, so a faster pipeline needs the extra replica on another GPU.
+- **The per-stage batch settings are described correctly:** `WHISPER_BATCH_SIZE`, `ALIGN_BATCH_SIZE` and `DIARIZE_BATCH_SIZE` were documented as batch sizes to tune for VRAM. With them, requests are grouped on a stage's queue; they are capped by `STAGE_MAX_ONGOING_REQUESTS`, and VRAM use is not affected. A larger `BATCH_SIZE`, whisper's batch size within one file, uses more VRAM and is faster, and the tuning guidance now refers to it.
+- `STAGE_MAX_ONGOING_REQUESTS` is described as a queue depth per replica.
+- The job status `running` and `progress.stage` are described as what they report: a job admitted to the pipeline, and the stage it was last sent to, where it may wait while the stage works on another file. The 0.5.0 text described the stage as the one now running.
+- `BATCH_WAIT_TIMEOUT`, `DIARIZE_BATCH_WAIT_TIMEOUT`, `WATCHDOG_STOP_TIMEOUT_SECONDS`, `EXTERNAL_ASR_CHUNK_SECONDS` and `EXTERNAL_ASR_TIMEOUT_SECONDS` are listed with the other settings, and the admission queue settings are marked as applying only with `MAX_INFLIGHT_AUDIO_SECONDS` set. `MAX_QUEUE_SIZE` is described as a value reported in `/queue-metrics`, and the admission settings as the way to limit the queue.
+- The claim that Ray Serve mode performs cross-request batching is removed from the README and the Docker Hub description, since a group of requests is run one at a time.
 
 ### v0.4.11 (2026-12-15)
 

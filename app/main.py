@@ -13,6 +13,7 @@ from typing import Optional
 from fastapi import FastAPI, File, UploadFile, Query, HTTPException, Header
 from fastapi.responses import JSONResponse, Response
 
+from app import cancellation
 from app.version import __version__
 from app.pipeline import (
     _env_int,
@@ -52,6 +53,7 @@ from app.request_flow import (
     admitted_job,
     busy_response,
     too_large_response,
+    alignment_field,
     diarization_fields,
     MaxUploadSizeMiddleware,
     startup_sweep,
@@ -90,8 +92,9 @@ async def lifespan(app: FastAPI):
     prom_metrics.bind_admission(get_controller())
     os.makedirs(JOB_DIR, exist_ok=True)
     startup_sweep()
-    if jobs_mod.async_jobs_enabled():
-        get_jobs().recover()
+    # Every start: recovers jobs, or removes their directories when the job
+    # API is off. The sweeps leave job directories to the job store.
+    get_jobs().recover()
     preload_whisper_model("startup")
     yield
 
@@ -108,7 +111,8 @@ app.add_middleware(MaxUploadSizeMiddleware, max_file_size_mb=MAX_FILE_SIZE_MB)
 
 def _run_pipeline_on_file(pcm_path, **kwargs):
     """Worker-thread entry: load the decoded job file, then run the pipeline."""
-    return run_pipeline(load_pcm(pcm_path), **kwargs)
+    with cancellation.watching(pcm_path):
+        return run_pipeline(load_pcm(pcm_path), **kwargs)
 
 
 async def _execute_job(pcm_path, params, progress):
@@ -255,6 +259,7 @@ async def transcribe_audio(
 
         detected_language = result.get("language", language or "en")
         diarization, diarization_header = diarization_fields(result)
+        alignment = alignment_field(result)
         headers = {"X-Diarization-Status": diarization_header} if diarization_header else None
 
         # Format output based on requested format
@@ -271,6 +276,8 @@ async def transcribe_audio(
                 logger.info(f"Including speaker embeddings in response: {list(speaker_embeddings.keys())}")
             if diarization:
                 response_data["diarization"] = diarization
+            if alignment:
+                response_data["alignment"] = alignment
 
             metric_status = "ok"
             return JSONResponse(content=response_data, headers=headers)
@@ -522,6 +529,7 @@ async def job_result(job_id: str, output_format: str = Query("json"),
         result, detected_language, output_format,
         bool(job.params.get("return_speaker_embeddings")), embeddings, diarization,
         headers=headers,
+        alignment=alignment_field(result),
     )
 
 

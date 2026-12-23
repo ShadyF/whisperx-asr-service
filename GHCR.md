@@ -10,8 +10,8 @@ Two variants are published per release. They share identical application code an
 
 | Tag | PyTorch | CUDA wheels | Supported GPUs |
 |-----|---------|-------------|----------------|
-| `:latest`, `:0.4.11` | 2.7.1 | cu126 | Pascal (10xx) through Hopper |
-| `:blackwell`, `:0.4.11-blackwell` | 2.8.0 | cu128 | Blackwell (RTX 50xx) |
+| `:latest`, `:0.4.12` | 2.7.1 | cu126 | Pascal (10xx) through Hopper |
+| `:blackwell`, `:0.4.12-blackwell` | 2.8.0 | cu128 | Blackwell (RTX 50xx) |
 
 If your GPU is an RTX 50xx, pull `:blackwell`. Every other NVIDIA card from 10xx onward should pull `:latest`.
 
@@ -85,7 +85,7 @@ Common environment variables. Full reference is in the GitHub README.
 | `ALLOWED_MODELS` | unset (all) | Comma-separated models clients may request |
 | `MAX_LOADED_MODELS` | `0` (no limit) | Whisper models kept in memory at once |
 | `MAX_FILE_SIZE_MB` | `1000` | Reject larger uploads |
-| `SERVE_MODE` | `simple` | `simple` (uvicorn) or `ray` (Ray Serve with batching) |
+| `SERVE_MODE` | `simple` | `simple` (uvicorn) or `ray` (Ray Serve, for several GPUs or stage replicas) |
 | `MODEL_KEEP_ALIVE_SECONDS` | `0` (disabled) | Unload idle Whisper models after this many seconds |
 | `MODEL_EVICTION_INTERVAL_SECONDS` | `60` (floor 30) | Sweep cadence for the eviction daemon |
 | `NO_SPEECH_THRESHOLD` | `0.6` | Native faster-whisper silence threshold (`0`-`1`) |

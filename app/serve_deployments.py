@@ -44,6 +44,7 @@ from app.pipeline import (
     _env_int,
     _whisper_models,
 )
+from app import cancellation
 from app.audio_io import as_audio_array
 
 AudioInput = Union[str, np.ndarray]
@@ -77,7 +78,18 @@ logger = logging.getLogger(__name__)
 WHISPER_BATCH_SIZE = int(os.getenv("WHISPER_BATCH_SIZE", "4"))
 ALIGN_BATCH_SIZE = int(os.getenv("ALIGN_BATCH_SIZE", "8"))
 DIARIZE_BATCH_SIZE = int(os.getenv("DIARIZE_BATCH_SIZE", "2"))
-BATCH_WAIT_TIMEOUT = float(os.getenv("BATCH_WAIT_TIMEOUT", "0.1"))
+# Seconds a stage waits for more requests before it runs the batch it has.
+#
+# The default is 0, which runs whatever has arrived without waiting.  A batch
+# is executed one item at a time (see `_StageWorker._run_items`), so collecting
+# a second request does not make the two run together; it only delays the
+# first one by this timeout at every stage it passes through.  The setting is
+# kept so that a nonzero wait is available if stage execution is ever made
+# parallel.
+BATCH_WAIT_TIMEOUT = float(os.getenv("BATCH_WAIT_TIMEOUT", "0"))
+DIARIZE_BATCH_WAIT_TIMEOUT = float(
+    os.getenv("DIARIZE_BATCH_WAIT_TIMEOUT") or BATCH_WAIT_TIMEOUT
+)
 
 # Replica counts -- per-stage overrides fall back to the shared default.
 _DEFAULT_REPLICAS = os.getenv("NUM_GPU_REPLICAS") or "1"
@@ -112,7 +124,9 @@ class _StageWorker:
         # One long-lived thread per replica. torch's CPU thread count is a
         # per-thread setting; the worker starts with the count of the
         # replica's event-loop thread, where stage work ran before, so CPU
-        # stages keep their speed.
+        # stages keep their speed. Together with the lock in _run_blocking,
+        # this runs a replica's calls one at a time; concurrency across
+        # requests comes from running more replicas of the stage.
         if self._executor is None:
             threads = torch.get_num_threads()
             logger.info(f"{self._name} stage: worker thread with {threads} torch threads")
@@ -159,22 +173,26 @@ def _raise_if_error(value):
 
 
 def _transcribe_path(audio, model_name, language, task, prompt, hotwords):
-    return _transcribe(as_audio_array(audio), model_name=model_name, language=language,
-                       task=task, initial_prompt=prompt, hotwords=hotwords)
+    with cancellation.watching(audio):
+        return _transcribe(as_audio_array(audio), model_name=model_name, language=language,
+                           task=task, initial_prompt=prompt, hotwords=hotwords)
 
 
 def _align_path(audio, result):
-    return _align(as_audio_array(audio), result)
+    with cancellation.watching(audio):
+        return _align(as_audio_array(audio), result)
 
 
 def _diarize_path(audio, result, num_spk, min_spk, max_spk, ret_emb):
-    return _diarize(as_audio_array(audio), result, num_speakers=num_spk,
-                    min_speakers=min_spk, max_speakers=max_spk,
-                    return_speaker_embeddings=ret_emb)
+    with cancellation.watching(audio):
+        return _diarize(as_audio_array(audio), result, num_speakers=num_spk,
+                        min_speakers=min_spk, max_speakers=max_spk,
+                        return_speaker_embeddings=ret_emb)
 
 
 def _run_pipeline_path(audio, **kwargs):
-    return _run_pipeline(as_audio_array(audio), **kwargs)
+    with cancellation.watching(audio):
+        return _run_pipeline(as_audio_array(audio), **kwargs)
 
 
 # ======================================================================
@@ -388,7 +406,7 @@ class DiarizeDeployment(_StageWorker):
 
     @serve.batch(
         max_batch_size=min(DIARIZE_BATCH_SIZE, STAGE_MAX_ONGOING_REQUESTS),
-        batch_wait_timeout_s=float(os.getenv("DIARIZE_BATCH_WAIT_TIMEOUT", "0.2")),
+        batch_wait_timeout_s=DIARIZE_BATCH_WAIT_TIMEOUT,
     )
     async def diarize_batch(
         self,

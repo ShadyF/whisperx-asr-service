@@ -863,10 +863,28 @@ class TestPipelineNativeDecode(unittest.TestCase):
         # Two jobs: the model leaves the cache after each and loads again.
         for _ in range(2):
             result = pipeline.align([0] * 10, {"segments": [], "language": "ar"})
-            self.assertEqual(result, {"segments": [], "language": "ar"})
+            self.assertEqual(
+                result, {"segments": [], "language": "ar", "_alignment": {"status": "ok"}}
+            )
             self.assertNotIn("ar", pipeline._align_models)
             self.assertNotIn("ar", pipeline._align_models_last_used)
         self.assertEqual(whisperx.load_align_model.call_count, 2)
+
+    def test_alignment_model_is_unloaded_before_the_out_of_memory_retry(self):
+        pipeline = self._pipeline(ALIGN_UNLOAD_AFTER_USE="true")
+        whisperx = sys.modules["whisperx"]
+        whisperx.load_align_model = Mock(return_value=("model", "meta"))
+        whisperx.align = Mock(side_effect=[
+            RuntimeError("CUDA out of memory"),
+            {"segments": [], "language": "ar"},
+        ])
+
+        # The failed attempt drops the model, so the retry loads a fresh one.
+        result = pipeline.align([0] * 10, {"segments": [], "language": "ar"})
+
+        self.assertEqual(result["_alignment"], {"status": "ok"})
+        self.assertEqual(whisperx.load_align_model.call_count, 2)
+        self.assertNotIn("ar", pipeline._align_models)
 
     def test_native_result_flows_unchanged_through_alignment_and_diarization(self):
         # Arrange empty and blank native outputs without loading real models.

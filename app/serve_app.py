@@ -60,6 +60,7 @@ from app.request_flow import (
     busy_response,
     unavailable_response,
     too_large_response,
+    alignment_field,
     diarization_fields,
     MaxUploadSizeMiddleware,
     startup_sweep,
@@ -191,10 +192,11 @@ class ASRIngress:
         os.makedirs(JOB_DIR, exist_ok=True)
         startup_sweep()
         # Asynchronous jobs. recover() reports jobs that were in flight when
-        # an earlier process stopped as interrupted instead of losing them.
+        # an earlier process stopped as interrupted instead of losing them,
+        # and removes job directories when the job API is off. It runs at
+        # every start because the sweeps leave job directories alone.
         self._jobs = JobManager(self._admission, self._execute_job)
-        if jobs_mod.async_jobs_enabled():
-            self._jobs.recover()
+        self._jobs.recover()
         try:
             if len([n for n in ray.nodes() if n.get("Alive")]) > 1:
                 logger.warning(
@@ -467,6 +469,7 @@ class ASRIngress:
         response = self._format_asr_response(
             result, detected_language, output_format,
             bool(job.params.get("return_speaker_embeddings")), embeddings, diarization,
+            alignment_field(result),
         )
         if diarization_header:
             response.headers["X-Diarization-Status"] = diarization_header
@@ -637,6 +640,7 @@ class ASRIngress:
             response = self._format_asr_response(
                 result, detected_language, output_format,
                 return_speaker_embeddings, speaker_embeddings, diarization,
+                alignment_field(result),
             )
             if diarization_header:
                 response.headers["X-Diarization-Status"] = diarization_header
@@ -899,10 +903,11 @@ class ASRIngress:
     @staticmethod
     def _format_asr_response(result, detected_language, output_format,
                              return_speaker_embeddings, speaker_embeddings,
-                             diarization=None):
+                             diarization=None, alignment=None):
         return format_asr_response(
             result, detected_language, output_format,
             return_speaker_embeddings, speaker_embeddings, diarization,
+            alignment=alignment,
         )
 
 

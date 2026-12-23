@@ -32,6 +32,10 @@ BYTES_PER_SECOND = SAMPLE_RATE * BYTES_PER_SAMPLE
 UPLOAD_CHUNK_BYTES = 1 << 20
 
 PCM_NAME = "audio.s16"
+# State file of an asynchronous job. A directory holding it belongs to the
+# job store (app.jobs), which keeps it until the result TTL passes; the
+# sweeps below leave it alone.
+JOB_STATE_NAME = "job.json"
 
 
 def _env_or_none(name: str) -> Optional[str]:
@@ -110,22 +114,31 @@ def as_audio_array(audio) -> np.ndarray:
 
 
 async def _run(cmd: List[str], timeout: Optional[float] = None) -> subprocess.CompletedProcess:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    """Run a command and collect its output without blocking the event loop.
+
+    The process is started with subprocess.Popen, which uses vfork or
+    posix_spawn, instead of the event loop's subprocess support. Under
+    uvloop that support uses fork(), and the fork handlers that gRPC
+    registers in a Ray process can delay a fork by several seconds, with
+    the event loop stopped for the whole delay.
+    """
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        out, err = await asyncio.to_thread(proc.communicate, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        await asyncio.to_thread(proc.communicate)
+        raise asyncio.TimeoutError() from None
     except BaseException:
-        # Cancelled request or timeout: do not leave ffmpeg running.
-        if proc.returncode is None:
+        # Cancelled request: do not leave ffmpeg running. The worker thread
+        # still in communicate() reaps the process once it exits.
+        if proc.poll() is None:
             try:
                 proc.kill()
             except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except Exception:
                 pass
         raise
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
@@ -232,6 +245,10 @@ def sweep(root: Optional[str] = None, max_age_seconds: Optional[float] = None,
     it is 0) and, in `temp_dir`, old upload copies and multipart spool files
     (`tmp*` regular files) left behind by a crash.
 
+    Directories of asynchronous jobs (those holding JOB_STATE_NAME) are left
+    alone: their results outlive a restart, and the job store removes them
+    when their TTL passes (app.jobs.JobStore.recover and forget_expired).
+
     Returns counts and bytes freed. Never raises.
     """
     root = root or JOB_DIR
@@ -261,6 +278,8 @@ def sweep(root: Optional[str] = None, max_age_seconds: Optional[float] = None,
         entries = []
     for name in entries:
         path = os.path.join(root, name)
+        if os.path.isfile(os.path.join(path, JOB_STATE_NAME)):
+            continue
         if os.path.isdir(path) and not os.path.islink(path) and _old(path):
             stats["bytes"] += _size(path)
             shutil.rmtree(path, ignore_errors=True)

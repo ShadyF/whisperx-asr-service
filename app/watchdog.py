@@ -19,8 +19,12 @@ WATCHDOG_INTERVAL_SECONDS (30), WATCHDOG_TIMEOUT_SECONDS (10),
 WATCHDOG_FAILURES (6), WATCHDOG_SHM_PATH (/dev/shm),
 WATCHDOG_SHM_MAX_USED_PCT (98), WATCHDOG_SHM_FAILURES (4),
 WATCHDOG_STOP_TIMEOUT_SECONDS (30).
+
+It also keeps Ray's log directory from filling up. /health fails when
+RAY_TMPDIR is nearly full, and log files must not be a reason to restart.
 """
 
+import json
 import os
 import signal
 import subprocess
@@ -68,9 +72,74 @@ def check_health(url: str, timeout: float) -> Optional[str]:
                 return None
             return f"HTTP {resp.status}"
     except urllib.error.HTTPError as e:
-        return f"HTTP {e.code}"
+        return f"HTTP {e.code}{_reasons(e)}"
     except Exception as e:  # connection refused, timeout, reset
         return f"{type(e).__name__}: {e}"
+
+
+def _reasons(response) -> str:
+    """The reasons /health gives for a failure, for the log."""
+    try:
+        reasons = json.loads(response.read(65536)).get("reasons") or []
+        return f" ({'; '.join(str(r) for r in reasons)})" if reasons else ""
+    except Exception:
+        return ""
+
+
+# Space used on the file system of Ray's logs, in percent: above the first
+# value the logs are trimmed until the use is below the second.
+LOGS_MAX_USED_PCT = 70.0
+LOGS_TARGET_USED_PCT = 40.0
+# The logs are trimmed only when they fill this much of the file system themselves
+LOGS_MIN_SHARE_PCT = 20.0
+
+
+def trim_ray_logs(directory: str, used=None) -> int:
+    """Free space when Ray's logs fill the file system they are on. Rotated
+    files are removed first, then the largest open ones are emptied. Nothing
+    is done where the logs are not what fills it, as on the disk of the
+    container when /ray-tmp is not mounted as a tmpfs. Returns the number of
+    files changed."""
+    used = used or shm_used_pct
+    before = used(directory) or 0
+    if before < LOGS_MAX_USED_PCT:
+        return 0
+    files = []
+    for root, _, names in os.walk(os.path.join(directory, "ray")):
+        if os.path.basename(root) != "logs" and "/logs/" not in root:
+            continue
+        for name in names:
+            path = os.path.join(root, name)
+            try:
+                size = os.stat(path).st_blocks * 512
+                if size and not os.path.islink(path):
+                    files.append((not name.rsplit(".", 1)[-1].isdigit(), -size, path))
+            except OSError:
+                pass
+    if total_bytes(directory) * LOGS_MIN_SHARE_PCT / 100 > -sum(size for _, size, _ in files):
+        return 0
+    changed = 0
+    for is_open, _, path in sorted(files):
+        if (used(directory) or 0) < LOGS_TARGET_USED_PCT:
+            break
+        try:
+            if is_open:
+                os.truncate(path, 0)
+            else:
+                os.unlink(path)
+            changed += 1
+        except OSError:
+            pass
+    return changed
+
+
+def total_bytes(path: str) -> int:
+    """Size of the file system the path is on, or 0."""
+    try:
+        stat = os.statvfs(path)
+        return stat.f_blocks * stat.f_frsize
+    except OSError:
+        return 0
 
 
 def shm_used_pct(path: str) -> Optional[float]:
@@ -95,6 +164,7 @@ class Watchdog:
         self.shm_max_used = _env_float("WATCHDOG_SHM_MAX_USED_PCT", 98)
         self.shm_max_failures = max(1, int(_env_float("WATCHDOG_SHM_FAILURES", 4)))
         self.stop_timeout = max(1.0, _env_float("WATCHDOG_STOP_TIMEOUT_SECONDS", 30))
+        self.ray_tmpdir = _env("RAY_TMPDIR") if _env("SERVE_MODE") == "ray" else None
         self.child: Optional[subprocess.Popen] = None
         self._stopping = False
 
@@ -168,6 +238,12 @@ class Watchdog:
                 time.sleep(min(0.5, self.interval))
             if not self.enabled or self._stopping:
                 continue
+
+            if self.ray_tmpdir:
+                trimmed = trim_ray_logs(self.ray_tmpdir)
+                if trimmed:
+                    _log(f"{self.ray_tmpdir} was over {LOGS_MAX_USED_PCT:g}% used; "
+                         f"trimmed {trimmed} Ray log files")
 
             reason = check_health(self.url, self.timeout)
             if reason is None:
